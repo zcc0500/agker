@@ -94,3 +94,15 @@ Claude/Codex/Gemini 与新 ACP 驱动的能力并不相等；Gemini 尚无原生
 - Orca/T3/Antumi 固定源码对照：docs/25、26、27。研究克隆和开发期代理插件不在源码包内，也不是运行依赖。
 
 如需多人一起开发，建议分别负责 `store/runtime`、`agents/provider`、`dist/UI`、`packaging/tests`，跨模块变更先约定 RPC 字段和状态语义。PR 必须说明真实验证范围及未覆盖项。
+
+## 7. Linux CI 备选门禁（GitHub Actions）
+
+`.github/workflows/agker-verify.yml` 在 GitHub 托管的 `ubuntu-24.04` 上依次执行 `cargo build --locked -p agker-web`、`bash scripts/verify.sh`、`bash scripts/test-browser.sh`，作为 fnOS 之外的 Linux 门禁备选（尤其在 fnOS 无法稳定运行浏览器门禁时）。
+
+- 触发与权限：`workflow_dispatch`、`push`/`pull_request`（`main`）；工作流只有 `contents: read`，不使用 `pull_request_target`、secrets、缓存写入或任何仓库写入。
+- 版本精度：Rust 精确固定为 `1.100.1`（`rustup` 安装后逐字比对 `rustc --version`，不匹配即失败；edition 2024 的最低要求是 1.85）；Playwright 精确固定为 npm 版本 `1.65.2`，并执行 `playwright install --with-deps chromium`。Node 写 `22`、Python 写 `3.12`，这两项是**版本范围**，运行时解析为当时最新的 22.x / 3.12.x，并非精确版本；`build-essential`/`pkg-config` 取 runner 当次 apt 源版本。四个第三方 Action 固定到完整提交 SHA，并标注其对应标签：checkout `v7.0.1`、setup-node `v7.2.0`、setup-python `v7.1.0`、upload-artifact `v7.0.2`。
+- 浏览器门禁只用本次源码构建的 `target/debug/agker` 与仓库内 `dist/`；不接真实供应商账号、不安装 Agent、不访问 NAS。
+- 产物写入：`ci-artifacts/` 是工作区内的**非隐藏**目录，在检出源码后立即创建（早于 apt/rustup 等可能失败的步骤）。`toolchain.txt`、`verify.log`、`browser-gates.log` 写入其中；浏览器门禁的 `mktemp` 临时目录通过 `TMPDIR` 指向 `ci-artifacts/tmp`，因此截图与报告也落在同一目录树。**上传范围逐项列出，不整目录上传**：`ci-artifacts/toolchain.txt`、`ci-artifacts/verify.log`、`ci-artifacts/browser-gates.log`，以及 `ci-artifacts/tmp/agker-browser-gates-*/` 下现有测试实际写出的 `*.png`、`report.json`、`computed-regions.json`。`ci-artifacts/tmp` 同时是各测试临时 `AGKER_HOME` 的父目录（SQLite 数据库、fixture bin、运行配置），整目录上传会一并带走这些内容，因此不作为上传路径。上传步骤为 `if: always()`、保留 7 天，`if-no-files-found: warn`（无产物不算失败）。upload-artifact 默认排除隐藏文件与隐藏目录内容，所以目录名取非隐藏；本工作流不再设置 `include-hidden-files`，沿用该默认行为（预期证据都在非隐藏路径下）。
+- 步骤语义：门禁命令与本地完全一致，不为 CI 跳过或放宽任何一项。浏览器门禁只在**源码检出、网关构建、Playwright/Chromium 安装三步都成功且 job 未被取消**时执行；`scripts/verify.sh` 失败不阻止它，两类结果一次拿全，但 job 仍判定为失败。上述三步任一失败或 job 被取消时，浏览器门禁会被跳过——跳过不能读成通过。
+- 不覆盖：fnpack/FPK 构建、包生命周期与安装验收、第三方源发布、真实模型/账号与真手机验收；这些仍在 fnOS 或单独授权窗口内进行。
+- 工作流存在不等于门禁已通过；结论必须以 GitHub 上针对具体提交的实际运行结果为准。Windows 上既有的 clippy/test 限制不因 CI 存在而改变。

@@ -1,0 +1,182 @@
+# Agker Linux 门禁备选：在 GitHub 托管的 ubuntu-24.04 上跑 scripts/verify.sh 与 scripts/test-browser.sh。
+# 说明：本文件存在不代表门禁已通过；必须以 GitHub 上真实运行的结果为准。
+# 不使用 pull_request_target、secrets、发布/推送或任何仓库写入；不打包 fnpack/FPK。
+name: agker-verify
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+# 只读：门禁只需要检出源码，不需要写仓库或读取 secrets。
+permissions:
+  contents: read
+
+concurrency:
+  group: agker-verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Linux gates (verify.sh + browser gates)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # 与本地已验证版本一致；edition 2024 的最低要求是 Rust 1.85。
+      # 不叫 RUST_TOOLCHAIN：那是 rustup/cargo 自己的工具链覆盖变量。
+      AGKER_RUST_TOOLCHAIN: '1.100.1'
+      PLAYWRIGHT_VERSION: '1.65.2'
+      # 非隐藏目录：upload-artifact 默认排除隐藏文件与隐藏目录内的内容，本工作流沿用该默认行为。
+      # 目录名保持非隐藏，预期证据都写在非隐藏路径下；上传范围在 upload 步骤逐项列出。
+      ARTIFACT_DIR: ${{ github.workspace }}/ci-artifacts
+    steps:
+      - name: Checkout source (read-only, no persisted credentials)
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      # 尽早建目录：后续任一步骤失败时 upload 步骤仍有可上传的路径。
+      - name: Prepare artifact directory
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/tmp"
+
+      - name: Install C build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+        timeout-minutes: 15
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            # 仅在镜像缺少 rustup 时，从 Rust 官方分发地址安装；不执行第三方脚本。
+            curl --proto '=https' --tlsv1.2 -sSf \
+              https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init \
+              -o "$RUNNER_TEMP/rustup-init"
+            chmod +x "$RUNNER_TEMP/rustup-init"
+            "$RUNNER_TEMP/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$AGKER_RUST_TOOLCHAIN" --profile minimal \
+            --component clippy --component rustfmt
+          rustup default "$AGKER_RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+          # 不用 `rustc --version | grep -q`：pipefail 下 grep 提前退出会让 rustc 收到 SIGPIPE，
+          # 管道返回非零并被误判成版本不符。改为取值后用 case 比对。
+          RUSTC_VERSION="$(rustc --version)"
+          case "$RUSTC_VERSION" in
+            "rustc $AGKER_RUST_TOOLCHAIN"*) ;;
+            *)
+              printf 'Unexpected rustc version: %s (expected %s)\n' "$RUSTC_VERSION" "$AGKER_RUST_TOOLCHAIN" >&2
+              exit 1
+              ;;
+          esac
+        timeout-minutes: 20
+
+      - name: Set up Node 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Record tool versions
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR"
+          {
+            printf 'commit: %s\n' "$GITHUB_SHA"
+            printf 'runner: %s\n' "$RUNNER_OS $RUNNER_ARCH"
+            rustc --version
+            cargo --version
+            cargo fmt --version
+            cargo clippy --version
+            node --version
+            npm --version
+            python3 --version
+            # sed 会读完输入；head -1 提前退出在 pipefail 下可能让 gcc 收到 SIGPIPE。
+            gcc --version | sed -n '1p'
+          } | tee "$ARTIFACT_DIR/toolchain.txt"
+        timeout-minutes: 5
+
+      - name: Install Playwright and Chromium in an external tools directory
+        id: playwright_install
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="$RUNNER_TEMP/agker-tools"
+          mkdir -p "$TOOLS_DIR"
+          # 外部工具目录，不写仓库、不新增生产 npm 依赖。
+          npm install --prefix "$TOOLS_DIR" --no-audit --no-fund "playwright@$PLAYWRIGHT_VERSION"
+          "$TOOLS_DIR/node_modules/.bin/playwright" install --with-deps chromium
+          echo "AGKER_TOOLS_DIR=$TOOLS_DIR" >> "$GITHUB_ENV"
+        timeout-minutes: 30
+
+      - name: Build gateway from this source
+        id: build_gateway
+        run: |
+          set -euo pipefail
+          cargo build --locked -p agker-web
+        timeout-minutes: 45
+
+      - name: Run scripts/verify.sh
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR"
+          bash scripts/verify.sh 2>&1 | tee "$ARTIFACT_DIR/verify.log"
+        timeout-minutes: 60
+
+      - name: Run scripts/test-browser.sh
+        # 只在源码检出、网关构建、Playwright/Chromium 安装都成功且 job 未被取消时执行；
+        # 不要求 verify.sh 成功，这样两类门禁结果一次拿全，job 仍按失败处理。
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.build_gateway.outcome == 'success' && steps.playwright_install.outcome == 'success' }}
+        env:
+          # 让 test-browser.sh 的 mktemp 产物目录落在可上传的位置。
+          TMPDIR: ${{ github.workspace }}/ci-artifacts/tmp
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/tmp"
+          # 浏览器门禁只用本次源码构建的二进制与仓库内 dist；不接真实账号、CLI 或 NAS。
+          AGKER_PLAYWRIGHT_MODULE="$AGKER_TOOLS_DIR/node_modules/playwright" \
+          AGKER_BIN="$GITHUB_WORKSPACE/target/debug/agker" \
+          AGKER_TEST_PUBLIC="$GITHUB_WORKSPACE/dist" \
+            bash scripts/test-browser.sh 2>&1 | tee "$ARTIFACT_DIR/browser-gates.log"
+        timeout-minutes: 60
+
+      - name: Upload gate logs and browser screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agker-verify-${{ github.run_id }}
+          # 逐项列出预期证据，不整目录上传：工具链记录、两个门禁日志，以及浏览器门禁产物目录
+          # （test-browser.sh 用 mktemp 在 TMPDIR 下建的 agker-browser-gates-XXXXXX）里现有测试
+          # 实际写出的截图与两份测量报告。
+          # ci-artifacts/tmp 同时是各测试临时 AGKER_HOME 的父目录（SQLite、fixture bin、运行配置），
+          # 整目录上传会一并带走这些内容，因此不作为路径；也不设置 include-hidden-files，
+          # 沿用默认排除隐藏文件与隐藏目录内容的行为。
+          path: |
+            ci-artifacts/toolchain.txt
+            ci-artifacts/verify.log
+            ci-artifacts/browser-gates.log
+            ci-artifacts/tmp/agker-browser-gates-*/*.png
+            ci-artifacts/tmp/agker-browser-gates-*/report.json
+            ci-artifacts/tmp/agker-browser-gates-*/computed-regions.json
+          if-no-files-found: warn
+          retention-days: 7
