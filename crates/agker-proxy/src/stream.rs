@@ -38,20 +38,28 @@ impl Decoder {
         events
     }
 
-    pub fn finish(&mut self) -> Option<String> {
-        if !self.event.is_empty() {
-            return Some(self.take_event());
-        }
+    /// Reports how the body ended, so a caller can tell a clean end of
+    /// stream from one that stopped in the middle of a frame.
+    ///
+    /// An SSE frame is only complete once its terminating blank line arrived.
+    /// Bytes left over at EOF — a `data:` line without its line
+    /// terminator, or a frame without its blank line — are a truncated frame,
+    /// not an event, and must never be forwarded as one.
+    pub fn finish(&mut self) -> End {
         let tail = std::mem::take(&mut self.tail);
-        if tail.is_empty() {
-            return None;
+        let event = std::mem::take(&mut self.event);
+        if tail.is_empty() && event.is_empty() {
+            return End::Clean;
         }
-        let mut events = Vec::new();
-        self.consume_line(&tail, &mut events);
-        if self.event.is_empty() {
-            events.into_iter().next()
-        } else {
-            Some(self.take_event())
+        let mut residual = event;
+        if !tail.is_empty() {
+            if !residual.is_empty() {
+                residual.push(LF);
+            }
+            residual.extend_from_slice(&tail);
+        }
+        End::Truncated {
+            data: String::from_utf8_lossy(&residual).into_owned(),
         }
     }
 
@@ -77,6 +85,53 @@ impl Decoder {
         let event = std::mem::take(&mut self.event);
         String::from_utf8_lossy(&event).into_owned()
     }
+}
+
+/// How an upstream SSE body ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// The body stopped on an event boundary; nothing is left undecoded.
+    Clean,
+    /// The body stopped inside a frame. `data` is what had been decoded so
+    /// far; it is not a legal event and must not be forwarded as one.
+    Truncated { data: String },
+}
+
+/// `finish_reason` values the Chat Completions wire defines for a choice
+/// that finished generating.
+///
+/// Anything outside this set — an empty string, a non-string, or a vendor
+/// value this proxy does not know — is not accepted as a completion signal, so
+/// such a stream cannot be reported as a finished answer unless the upstream
+/// also sends its `[DONE]` terminator.
+const COMPLETION_FINISH_REASONS: [&str; 5] = [
+    "stop",
+    "length",
+    "tool_calls",
+    "content_filter",
+    "function_call",
+];
+
+/// True when an upstream Chat Completions chunk carries a supported
+/// `finish_reason`, which is that wire's own completion signal for a choice.
+///
+/// `[DONE]` is the stream terminator, but it is not the only legal way an
+/// OpenAI-compatible upstream ends: a final chunk with a supported
+/// `finish_reason` is already complete. An EOF with neither is a truncated
+/// stream, not a success.
+pub fn signals_completion(data: &str) -> bool {
+    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+        return false;
+    };
+    let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
+        return false;
+    };
+    choices.iter().any(|choice| {
+        choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| COMPLETION_FINISH_REASONS.contains(&reason))
+    })
 }
 
 fn frame(event: &str, value: &Value) -> String {
@@ -502,11 +557,77 @@ mod tests {
     }
 
     #[test]
-    fn decoder_flushes_unterminated_final_event() {
+    fn decoder_reports_a_clean_end_on_an_event_boundary() {
+        let mut decoder = Decoder::default();
+        assert_eq!(decoder.push(b"data: last\n\n"), vec!["last"]);
+        assert_eq!(decoder.finish(), End::Clean);
+    }
+
+    #[test]
+    fn decoder_reports_a_line_without_terminator_as_truncated() {
         let mut decoder = Decoder::default();
         assert!(decoder.push(b"data: last").is_empty());
-        assert_eq!(decoder.finish().as_deref(), Some("last"));
-        assert!(decoder.finish().is_none());
+        assert_eq!(
+            decoder.finish(),
+            End::Truncated {
+                data: "data: last".to_string()
+            }
+        );
+        // State is consumed, so a second call cannot resurrect the residue.
+        assert_eq!(decoder.finish(), End::Clean);
+    }
+
+    #[test]
+    fn decoder_reports_a_frame_without_blank_line_as_truncated() {
+        let mut decoder = Decoder::default();
+        assert!(decoder.push(b"data: last\n").is_empty());
+        assert_eq!(
+            decoder.finish(),
+            End::Truncated {
+                data: "last".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn completion_signal_is_detected_only_for_a_supported_finish_reason() {
+        for reason in [
+            "stop",
+            "length",
+            "tool_calls",
+            "content_filter",
+            "function_call",
+        ] {
+            let chunk = format!(
+                "{{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}"
+            );
+            assert!(
+                signals_completion(&chunk),
+                "{reason} must be a completion signal"
+            );
+        }
+        // An empty string is not a completion signal.
+        assert!(!signals_completion(
+            "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"\"}]}"
+        ));
+        // Nor is a value this wire does not define.
+        assert!(!signals_completion(
+            "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"eos_token\"}]}"
+        ));
+        assert!(!signals_completion(
+            "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":1}]}"
+        ));
+        assert!(!signals_completion(
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}"
+        ));
+        assert!(!signals_completion(
+            "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}"
+        ));
+        assert!(!signals_completion("{\"usage\":{\"prompt_tokens\":1}}"));
+        assert!(!signals_completion(
+            "{\"choices\":[{\"delta\":{\"content\":\"Hel\""
+        ));
+        assert!(!signals_completion("[DONE]"));
     }
 
     #[test]
