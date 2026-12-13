@@ -62,6 +62,61 @@ pub struct TaskRun {
     pub run_id: String,
 }
 
+/// Stable reason codes for a refused run claim. Clients may switch on these; the
+/// human-readable text stays in [`TaskWorkflowError`].
+pub const REASON_STATUS_NOT_READY: &str = "status_not_ready";
+pub const REASON_NO_APPROVED_PLAN: &str = "no_approved_plan";
+pub const REASON_PROJECT_REFERENCE_MISSING: &str = "project_reference_missing";
+pub const REASON_DEPENDENCIES_NOT_DONE: &str = "dependencies_not_done";
+
+/// Read-only verdict on whether the store would claim a run for this task now.
+/// `store_startable` is a store fact only: it says nothing about agent
+/// installation, authentication, model routing or any other runtime readiness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskStartCheck {
+    pub store_startable: bool,
+    pub reason: Option<&'static str>,
+    pub blocked_dependencies: Vec<String>,
+    pub missing_project_id: Option<String>,
+}
+
+impl TaskStartCheck {
+    /// The refusal `task_start` raises for this verdict, so a preview and the
+    /// real claim can never disagree about what blocks a run.
+    fn refusal(&self, status: &str) -> Option<TaskWorkflowError> {
+        match self.reason? {
+            REASON_STATUS_NOT_READY => Some(TaskWorkflowError::InvalidTransition {
+                status: status.into(),
+                action: "start",
+            }),
+            REASON_NO_APPROVED_PLAN => Some(TaskWorkflowError::InvalidInput(
+                "task has no approved plan".into(),
+            )),
+            REASON_PROJECT_REFERENCE_MISSING => Some(TaskWorkflowError::MissingReference {
+                kind: "project",
+                id: self.missing_project_id.clone().unwrap_or_default(),
+            }),
+            REASON_DEPENDENCIES_NOT_DONE => Some(TaskWorkflowError::DependenciesNotDone(
+                self.blocked_dependencies.clone(),
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// `tasks.explain` payload: what the store would answer right now, decided from
+/// reads alone. Serialized in camelCase for the RPC surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStartExplanation {
+    pub task_id: String,
+    pub status: String,
+    pub store_startable: bool,
+    pub reason: Option<&'static str>,
+    pub blocked_dependencies: Vec<String>,
+    pub missing_project_id: Option<String>,
+}
+
 /// Domain failures are distinct from SQLite failures for accurate RPC error mapping.
 #[derive(Debug)]
 pub enum TaskWorkflowError {
@@ -183,19 +238,71 @@ fn validate_edit(conn: &Connection, edit: &TaskEdit) -> Result<()> {
     }
     Ok(())
 }
-fn reference(conn: &Connection, table: &str, kind: &'static str, id: &str) -> Result<()> {
-    let exists: bool = conn.query_row(
+fn exists(conn: &Connection, table: &str, id: &str) -> Result<bool> {
+    Ok(conn.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
         [id],
         |r| r.get(0),
-    )?;
-    if !exists {
+    )?)
+}
+fn reference(conn: &Connection, table: &str, kind: &'static str, id: &str) -> Result<()> {
+    if !exists(conn, table, id)? {
         return Err(TaskWorkflowError::MissingReference {
             kind,
             id: id.into(),
         });
     }
     Ok(())
+}
+
+/// The single read-only judgement behind both `task_explain` and `task_start`.
+/// It runs inside the caller's transaction and writes nothing.
+fn start_check(conn: &Connection, task: &TaskDetails) -> Result<TaskStartCheck> {
+    let blocked = |reason| TaskStartCheck {
+        store_startable: false,
+        reason: Some(reason),
+        blocked_dependencies: Vec::new(),
+        missing_project_id: None,
+    };
+    if task.status != "ready" {
+        return Ok(blocked(REASON_STATUS_NOT_READY));
+    }
+    let approved: bool = conn.query_row(
+        "SELECT approved FROM task_details WHERE task_id=?1",
+        [&task.id],
+        |r| r.get(0),
+    )?;
+    if !approved || task.plan.as_deref().is_none_or(|p| p.trim().is_empty()) {
+        return Ok(blocked(REASON_NO_APPROVED_PLAN));
+    }
+    if let Some(project) = &task.project_id
+        && !exists(conn, "projects", project)?
+    {
+        return Ok(TaskStartCheck {
+            store_startable: false,
+            reason: Some(REASON_PROJECT_REFERENCE_MISSING),
+            blocked_dependencies: Vec::new(),
+            missing_project_id: Some(project.clone()),
+        });
+    }
+    let blocked_dependencies = conn
+        .prepare("SELECT d.dependency_id FROM task_dependencies d LEFT JOIN tasks t ON t.id=d.dependency_id WHERE d.task_id=?1 AND (t.id IS NULL OR t.status<>'done') ORDER BY d.dependency_id")?
+        .query_map([&task.id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if !blocked_dependencies.is_empty() {
+        return Ok(TaskStartCheck {
+            store_startable: false,
+            reason: Some(REASON_DEPENDENCIES_NOT_DONE),
+            blocked_dependencies,
+            missing_project_id: None,
+        });
+    }
+    Ok(TaskStartCheck {
+        store_startable: true,
+        reason: None,
+        blocked_dependencies: Vec::new(),
+        missing_project_id: None,
+    })
 }
 fn read_details(conn: &Connection, id: &str) -> Result<Option<TaskDetails>> {
     let found = conn.query_row(
@@ -462,23 +569,52 @@ impl Store {
         })
     }
 
+    /// Read-only preview of the judgement `task_start` applies. It creates no
+    /// run, no event and no write of any kind; the claim re-decides inside its
+    /// own immediate transaction, so a preview can never authorize a start.
+    pub fn task_explain(&self, id: &str) -> Result<TaskStartExplanation> {
+        let tx = self.conn.unchecked_transaction()?;
+        let task = required(&tx, id)?;
+        let check = start_check(&tx, &task)?;
+        tx.commit()?;
+        Ok(TaskStartExplanation {
+            task_id: task.task.id.clone(),
+            status: task.task.status.clone(),
+            store_startable: check.store_startable,
+            reason: check.reason,
+            blocked_dependencies: check.blocked_dependencies,
+            missing_project_id: check.missing_project_id,
+        })
+    }
+
     /// Atomically claim exactly one run after approval and after every dependency is accepted.
     pub fn task_start(&self, id: &str) -> Result<TaskRun> {
         self.task_write(|conn| {
-            let task = required(conn,id)?;
-            state(&task,&["ready"],"start")?;
-            let approved: bool = conn.query_row("SELECT approved FROM task_details WHERE task_id=?1",[id],|r|r.get(0))?;
-            if !approved || task.plan.as_deref().is_none_or(|p| p.trim().is_empty()) {
-                return Err(TaskWorkflowError::InvalidInput("task has no approved plan".into()));
+            let task = required(conn, id)?;
+            // A preview may be stale by now: this immediate transaction re-decides everything.
+            let check = start_check(conn, &task)?;
+            if let Some(refusal) = check.refusal(&task.status) {
+                return Err(refusal);
             }
-            if let Some(project) = &task.project_id { reference(conn,"projects","project",project)?; }
-            let blocked = conn.prepare("SELECT d.dependency_id FROM task_dependencies d LEFT JOIN tasks t ON t.id=d.dependency_id WHERE d.task_id=?1 AND (t.id IS NULL OR t.status<>'done') ORDER BY d.dependency_id")?
-                .query_map([id],|r|r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
-            if !blocked.is_empty() { return Err(TaskWorkflowError::DependenciesNotDone(blocked)); }
             let run_id = uuid::Uuid::new_v4().to_string();
-            conn.execute("UPDATE task_details SET current_run_id=?1 WHERE task_id=?2",params![run_id,id])?;
-            record(conn,&task,"started","running","runtime",None,Some(&run_id),None)?;
-            Ok(TaskRun { task:required(conn,id)?,run_id })
+            conn.execute(
+                "UPDATE task_details SET current_run_id=?1 WHERE task_id=?2",
+                params![run_id, id],
+            )?;
+            record(
+                conn,
+                &task,
+                "started",
+                "running",
+                "runtime",
+                None,
+                Some(&run_id),
+                None,
+            )?;
+            Ok(TaskRun {
+                task: required(conn, id)?,
+                run_id,
+            })
         })
     }
 
@@ -1213,5 +1349,289 @@ mod tests {
             );
         }
         let _ = fs::remove_file(path);
+    }
+
+    /// Everything a preview could have disturbed: details, dependencies, audit history.
+    fn explain_snapshot(store: &Store, id: &str) -> String {
+        format!("{:?}", store.task_details(id).unwrap())
+    }
+
+    #[test]
+    fn explain_reports_stable_reason_codes_and_writes_nothing() {
+        let store = Store::open_memory().unwrap();
+        let task = store
+            .create_task_detailed(&edit("explain"), None, &[])
+            .unwrap();
+
+        let before = explain_snapshot(&store, &task.id);
+        let pending = store.task_explain(&task.id).unwrap();
+        assert_eq!(pending.task_id, task.task.id);
+        assert_eq!(pending.status, "pending");
+        assert!(!pending.store_startable);
+        assert_eq!(pending.reason, Some(REASON_STATUS_NOT_READY));
+        assert!(pending.blocked_dependencies.is_empty());
+        assert_eq!(explain_snapshot(&store, &task.id), before);
+
+        store.task_submit_plan(&task.id, "approved scope").unwrap();
+        let awaiting = store.task_explain(&task.id).unwrap();
+        assert_eq!(awaiting.status, "awaiting_approval");
+        assert_eq!(awaiting.reason, Some(REASON_STATUS_NOT_READY));
+
+        store.task_approve(&task.id, "test-user", None).unwrap();
+        let before = explain_snapshot(&store, &task.id);
+        let ready = store.task_explain(&task.id).unwrap();
+        assert!(ready.store_startable);
+        assert_eq!(ready.reason, None);
+        assert!(ready.blocked_dependencies.is_empty());
+        assert!(ready.missing_project_id.is_none());
+        // A preview claims no run, records no event and moves no task.
+        assert_eq!(explain_snapshot(&store, &task.id), before);
+        let details = store.task_details(&task.id).unwrap().unwrap();
+        assert_eq!(details.status, "ready");
+        assert!(details.current_run_id.is_none());
+        assert!(details.events.iter().all(|event| event.kind != "started"));
+        // Only task_start may claim the attempt.
+        let run = store.task_start(&task.id).unwrap();
+        assert_eq!(run.task.status, "running");
+    }
+
+    #[test]
+    fn explain_matches_the_start_refusal_when_approval_is_missing() {
+        let store = Store::open_memory().unwrap();
+        let task = store
+            .create_task_detailed(&edit("no approval"), None, &[])
+            .unwrap();
+        approve(&store, &task.id);
+
+        // An approval that is no longer on record (revoked, imported, hand-edited).
+        store
+            .conn
+            .execute(
+                "UPDATE task_details SET approved=0 WHERE task_id=?1",
+                [&task.id],
+            )
+            .unwrap();
+        let revoked = store.task_explain(&task.id).unwrap();
+        assert_eq!(revoked.status, "ready");
+        assert!(!revoked.store_startable);
+        assert_eq!(revoked.reason, Some(REASON_NO_APPROVED_PLAN));
+        assert!(matches!(
+            store.task_start(&task.id),
+            Err(TaskWorkflowError::InvalidInput(_))
+        ));
+
+        // An approved flag over a blank plan is still not an approved plan.
+        store
+            .conn
+            .execute(
+                "UPDATE task_details SET approved=1, plan='   ' WHERE task_id=?1",
+                [&task.id],
+            )
+            .unwrap();
+        let blank = store.task_explain(&task.id).unwrap();
+        assert_eq!(blank.reason, Some(REASON_NO_APPROVED_PLAN));
+        assert!(store.task_start(&task.id).is_err());
+    }
+
+    #[test]
+    fn explain_reports_blocked_dependencies_and_clears_when_they_are_accepted() {
+        let store = Store::open_memory().unwrap();
+        let first = store
+            .create_task_detailed(&edit("first"), None, &[])
+            .unwrap();
+        let deps = vec![first.id.clone()];
+        let second = store
+            .create_task_detailed(&edit("second"), None, &deps)
+            .unwrap();
+        approve(&store, &second.id);
+
+        let before = explain_snapshot(&store, &second.id);
+        let blocked = store.task_explain(&second.id).unwrap();
+        assert!(!blocked.store_startable);
+        assert_eq!(blocked.reason, Some(REASON_DEPENDENCIES_NOT_DONE));
+        assert_eq!(blocked.blocked_dependencies, deps);
+        assert_eq!(explain_snapshot(&store, &second.id), before);
+        assert!(matches!(
+            store.task_start(&second.id),
+            Err(TaskWorkflowError::DependenciesNotDone(ref ids)) if *ids == deps
+        ));
+
+        approve(&store, &first.id);
+        let attempt = store.task_start(&first.id).unwrap();
+        store
+            .task_submit_review(&first.id, &attempt.run_id, "done for review")
+            .unwrap();
+        // Review is not acceptance: the dependency still blocks.
+        assert_eq!(
+            store.task_explain(&second.id).unwrap().reason,
+            Some(REASON_DEPENDENCIES_NOT_DONE)
+        );
+        store.task_accept(&first.id, "test-user", None).unwrap();
+
+        let released = store.task_explain(&second.id).unwrap();
+        assert!(released.store_startable);
+        assert_eq!(released.reason, None);
+        assert!(released.blocked_dependencies.is_empty());
+        // Releasing the explanation still claims nothing by itself.
+        assert!(
+            store
+                .task_details(&second.id)
+                .unwrap()
+                .unwrap()
+                .current_run_id
+                .is_none()
+        );
+        assert_eq!(store.task_start(&second.id).unwrap().task.status, "running");
+    }
+
+    #[test]
+    fn explain_reports_a_missing_project_reference() {
+        let store = Store::open_memory().unwrap();
+        let project = store
+            .save_project("fixture", "/test/explain-project")
+            .unwrap();
+        let mut draft = edit("with project");
+        draft.project_id = Some(project.id.clone());
+        let task = store.create_task_detailed(&draft, None, &[]).unwrap();
+        approve(&store, &task.id);
+        assert!(store.task_explain(&task.id).unwrap().store_startable);
+
+        // A database whose referenced project row is gone (import, restore, manual edit).
+        store
+            .conn
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        store
+            .conn
+            .execute("DELETE FROM projects WHERE id=?1", [&project.id])
+            .unwrap();
+        store
+            .conn
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+
+        let explained = store.task_explain(&task.id).unwrap();
+        assert!(!explained.store_startable);
+        assert_eq!(explained.reason, Some(REASON_PROJECT_REFERENCE_MISSING));
+        assert_eq!(
+            explained.missing_project_id.as_deref(),
+            Some(project.id.as_str())
+        );
+        assert!(matches!(
+            store.task_start(&task.id),
+            Err(TaskWorkflowError::MissingReference {
+                kind: "project",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn explain_never_weakens_a_human_decision_or_a_terminal_state() {
+        let store = Store::open_memory().unwrap();
+
+        let rejected = store
+            .create_task_detailed(&edit("rejected"), None, &[])
+            .unwrap();
+        store.task_submit_plan(&rejected.id, "plan").unwrap();
+        store
+            .task_reject(&rejected.id, "human", "wrong scope")
+            .unwrap();
+        let explained = store.task_explain(&rejected.id).unwrap();
+        assert_eq!(explained.status, "rejected");
+        assert!(!explained.store_startable);
+        assert_eq!(explained.reason, Some(REASON_STATUS_NOT_READY));
+        assert!(store.task_start(&rejected.id).is_err());
+        assert!(store.task_approve(&rejected.id, "human", None).is_err());
+
+        let cancelled = store
+            .create_task_detailed(&edit("cancelled"), None, &[])
+            .unwrap();
+        approve(&store, &cancelled.id);
+        assert!(store.task_explain(&cancelled.id).unwrap().store_startable);
+        store.task_cancel(&cancelled.id, "human", "stop").unwrap();
+        assert_eq!(
+            store.task_explain(&cancelled.id).unwrap().reason,
+            Some(REASON_STATUS_NOT_READY)
+        );
+        assert!(store.task_start(&cancelled.id).is_err());
+
+        let done = store
+            .create_task_detailed(&edit("done"), None, &[])
+            .unwrap();
+        approve(&store, &done.id);
+        let run = store.task_start(&done.id).unwrap();
+        store
+            .task_submit_review(&done.id, &run.run_id, "evidence")
+            .unwrap();
+        store.task_accept(&done.id, "human", None).unwrap();
+        let explained = store.task_explain(&done.id).unwrap();
+        assert_eq!(explained.status, "done");
+        assert_eq!(explained.reason, Some(REASON_STATUS_NOT_READY));
+        assert!(store.task_start(&done.id).is_err());
+
+        // Rework reopens the draft but never carries the old approval forward.
+        store.task_rework(&rejected.id, "human", "revise").unwrap();
+        let reopened = store.task_explain(&rejected.id).unwrap();
+        assert_eq!(reopened.status, "pending");
+        assert!(!reopened.store_startable);
+        assert!(store.task_start(&rejected.id).is_err());
+    }
+
+    #[test]
+    fn a_startable_preview_never_authorizes_a_later_start() {
+        let path = std::env::temp_dir().join(format!("agker-explain-{}.db", uuid::Uuid::new_v4()));
+        let db = path.to_string_lossy().into_owned();
+        let task_id = {
+            let store = Store::open(&db).unwrap();
+            let task = store
+                .create_task_detailed(&edit("race"), None, &[])
+                .unwrap();
+            approve(&store, &task.id);
+            task.task.id
+        };
+        let store = Store::open(&db).unwrap();
+        let other = Store::open(&db).unwrap();
+        other
+            .conn
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        assert!(store.task_explain(&task_id).unwrap().store_startable);
+        // Another connection claims the only attempt after the preview was taken.
+        other.task_start(&task_id).unwrap();
+        assert!(matches!(
+            store.task_start(&task_id),
+            Err(TaskWorkflowError::InvalidTransition { .. })
+        ));
+        assert_eq!(
+            store.task_explain(&task_id).unwrap().reason,
+            Some(REASON_STATUS_NOT_READY)
+        );
+
+        // Same for a human decision taken after the preview.
+        let cancelled = store
+            .create_task_detailed(&edit("cancel after preview"), None, &[])
+            .unwrap();
+        approve(&store, &cancelled.id);
+        assert!(store.task_explain(&cancelled.id).unwrap().store_startable);
+        other
+            .task_cancel(&cancelled.id, "human", "changed my mind")
+            .unwrap();
+        assert!(store.task_start(&cancelled.id).is_err());
+
+        drop(store);
+        drop(other);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn explain_rejects_an_unknown_task_instead_of_inventing_one() {
+        let store = Store::open_memory().unwrap();
+        assert!(matches!(
+            store.task_explain("missing"),
+            Err(TaskWorkflowError::NotFound(_))
+        ));
+        assert!(store.list_tasks().unwrap().is_empty());
     }
 }
