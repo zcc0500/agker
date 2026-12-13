@@ -43,6 +43,32 @@ js_check() {
   [ "$count" -gt 0 ] || { printf 'No JavaScript files found\n' >&2; return 1; }
   printf 'JS files checked: %s\n' "$count"
 }
+shell_syntax_check() {
+  # bash -n parses only its first operand, so every script needs its own check.
+  local file count=0 failed=0 cmd_count=0
+  local -a files=(
+    "$ROOT/fpk/build.sh"
+    "$ROOT"/fpk/src/cmd/*
+    "$ROOT/scripts/package-check.sh"
+    "$ROOT/scripts/verify.sh"
+  )
+  for file in "${files[@]}"; do
+    case "$file" in
+      "$ROOT/fpk/src/cmd/"*) cmd_count=$((cmd_count+1)) ;;
+    esac
+    if [ ! -f "$file" ]; then
+      printf 'Missing shell file: %s\n' "$file" >&2
+      failed=1
+      continue
+    fi
+    count=$((count+1))
+    bash -n "$file" || { printf 'Shell syntax failed: %s\n' "$file" >&2; failed=1; }
+  done
+  # An unmatched cmd glob must fail closed, not silently check fewer files.
+  [ "$cmd_count" -gt 0 ] || { printf 'No shell files matched: %s\n' "$ROOT/fpk/src/cmd/*" >&2; failed=1; }
+  printf 'Shell files checked: %s\n' "$count"
+  return "$failed"
+}
 status=0
 # Run every gate even when an earlier one fails, but never mask the exit code.
 run_step cargo-fmt 'cargo fmt --check' cargo fmt --all --check || status=1
@@ -50,6 +76,6 @@ run_step cargo-clippy 'cargo clippy (locked)' cargo clippy --workspace --all-tar
 run_step cargo-test 'cargo test (locked)' cargo test --workspace "${CARGO_FLAGS[@]}" || status=1
 run_step frontend-js 'frontend JS syntax' js_check || status=1
 run_step package-check 'package checker positive/negative cases' python3 -I "$ROOT/scripts/test-package-check.py" || status=1
-run_step shell-syntax 'lifecycle/build shell syntax' bash -n "$ROOT/fpk/build.sh" "$ROOT"/fpk/src/cmd/* "$ROOT/scripts/package-check.sh" "$ROOT/scripts/verify.sh" || status=1
+run_step shell-syntax 'lifecycle/build shell syntax' shell_syntax_check || status=1
 printf '\nVerification complete: exit=%s\n' "$status"
 exit "$status"
