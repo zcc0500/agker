@@ -10,3 +10,5 @@ pub const CONVERSATIONS_DELETE: &str = "conversations.delete";
 pub const CONVERSATIONS_SEARCH: &str = "conversations.search";
 
 pub const TASKS_CONVERSATIONS: &str = "tasks.conversations";
+/// Read-only preview of why the store would or would not claim a task run.
+pub const TASKS_EXPLAIN: &str = "tasks.explain";

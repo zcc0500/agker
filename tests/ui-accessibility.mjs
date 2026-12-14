@@ -36,6 +36,7 @@ async function handle(method, p) {
   const task = tasks.find(t => t.id === p.id)
   if (method === 'tasks.list') return tasks
   if (method === 'tasks.get') return task
+  if (method === 'tasks.explain') return {taskId:task.id,status:task.status,storeStartable:task.status==='ready',reason:task.status==='ready'?null:'status_not_ready',blockedDependencies:[],missingProjectId:null}
   if (method === 'projects.list') return projects
   if (method === 'agents.list') return [{id:'claude',installed:true,capabilities:{conversationAdapter:true}}]
   if (method === 'tasks.update') { assert.equal(task.status,'pending'); Object.assign(task,{title:p.title,description:p.description,dependencies:p.dependencies}); return task }

@@ -98,6 +98,26 @@ fn pipe_upstream(resp: reqwest::Response, protocol: UpstreamKind) -> Response {
     }
 }
 
+/// How long a translated stream keeps waiting for the upstream body to end
+/// after the upstream itself signalled a legal completion.
+///
+/// A Chat Completions provider closes the body as soon as it has sent its
+/// completion signal, so a short grace is enough to receive what may still be
+/// in flight behind it — a trailing `usage` chunk, a last blank line an
+/// intermediary has not flushed yet — and to notice that the tail was cut in
+/// the middle of a frame. Waiting without a bound is not acceptable: an
+/// upstream that simply keeps the connection open (keep-alive comments, a
+/// stalled intermediary) would leave this caller without any terminal frame,
+/// forever. The wait is therefore capped by an absolute deadline measured
+/// from the completion signal, and chunks that arrive afterwards do not push
+/// it back; when it expires the stream fails closed and the upstream response
+/// is released.
+const COMPLETION_EOF_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The upstream body of a translated stream, so it can be released before the
+/// stream itself ends.
+type UpstreamBody =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 /// Translates an upstream SSE body on the fly: each decoded event is emitted as
 /// soon as it arrives, so callers see the first token before the provider stops.
 fn translated_sse(
@@ -106,25 +126,36 @@ fn translated_sse(
     model: String,
 ) -> Response {
     struct State {
-        upstream: std::pin::Pin<
-            Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>,
-        >,
+        /// `None` once the proxy gave up and released the upstream response.
+        upstream: Option<UpstreamBody>,
         decoder: crate::stream::Decoder,
         translator: crate::stream::Translator,
         model: String,
         pending: VecDeque<Bytes>,
         closing: bool,
+        /// Set once the upstream itself signalled a legal completion.
+        completed: bool,
+        /// Set once the upstream sent its `[DONE]` terminator. The body is
+        /// still drained to EOF afterwards, so a truncated tail or a
+        /// transport failure behind the marker cannot pass as a clean end.
+        terminated: bool,
+        /// Absolute instant by which the body must have ended once a
+        /// completion was signalled. Fixed at the signal, never extended.
+        deadline: Option<tokio::time::Instant>,
     }
 
     let mut initial = translator;
     let head = initial.start(&model);
     let state = State {
-        upstream: Box::pin(resp.bytes_stream()),
+        upstream: Some(Box::pin(resp.bytes_stream())),
         decoder: crate::stream::Decoder::default(),
         translator: initial,
         model,
         pending: VecDeque::from([Bytes::from(head)]),
         closing: false,
+        completed: false,
+        terminated: false,
+        deadline: None,
     };
 
     let stream = futures_util::stream::unfold(Some(state), |state| async move {
@@ -136,7 +167,36 @@ fn translated_sse(
             if state.closing {
                 return None;
             }
-            match state.upstream.next().await {
+            // Once a completion was signalled the body must end by an
+            // absolute deadline; later chunks do not extend it.
+            let next = {
+                let Some(upstream) = state.upstream.as_mut() else {
+                    // Only set after the proxy gave up; the stream is closed there.
+                    return None;
+                };
+                match state.deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, upstream.next()).await,
+                    None => Ok(upstream.next().await),
+                }
+            };
+            let next = match next {
+                Ok(next) => next,
+                Err(_elapsed) => {
+                    // Fixed local text, and no successful terminal frame:
+                    // the body never ended, so nothing proves the tail was
+                    // delivered. Releasing the response drops the upstream
+                    // connection instead of holding it open.
+                    state.upstream = None;
+                    state.pending.push_back(Bytes::from(
+                        state
+                            .translator
+                            .error("upstream stream did not end after a completion signal"),
+                    ));
+                    state.closing = true;
+                    continue;
+                }
+            };
+            match next {
                 Some(Ok(chunk)) => {
                     for event in state.decoder.push(&chunk) {
                         let event = event.trim();
@@ -144,37 +204,59 @@ fn translated_sse(
                             continue;
                         }
                         if event == "[DONE]" {
-                            state
-                                .pending
-                                .push_back(Bytes::from(state.translator.finish(&state.model)));
-                            state.closing = true;
-                        } else {
-                            let translated = state.translator.chunk(event, &state.model);
-                            if !translated.is_empty() {
-                                state.pending.push_back(Bytes::from(translated));
-                            }
+                            // The terminator is a legal completion, but the
+                            // body is still drained to EOF: a truncated frame
+                            // or a transport failure behind it must not be
+                            // reported as a finished answer.
+                            state.completed = true;
+                            state.terminated = true;
+                            // First signal wins: the wait for EOF starts here
+                            // and no later chunk can move the deadline.
+                            state.deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + COMPLETION_EOF_GRACE
+                            });
+                            continue;
+                        }
+                        if state.terminated {
+                            // Nothing after the terminator belongs to the
+                            // answer; it is only decoded to detect residue.
+                            continue;
+                        }
+                        let translated = state.translator.chunk(event, &state.model);
+                        if !translated.is_empty() {
+                            state.pending.push_back(Bytes::from(translated));
+                        }
+                        if crate::stream::signals_completion(event) {
+                            state.completed = true;
+                            state.deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + COMPLETION_EOF_GRACE
+                            });
                         }
                     }
                 }
-                Some(Err(error)) => {
-                    state
-                        .pending
-                        .push_back(Bytes::from(state.translator.error(&error.to_string())));
+                Some(Err(_)) => {
+                    // Fixed local text: a reqwest error string can carry
+                    // upstream URLs and other provider detail.
+                    state.pending.push_back(Bytes::from(
+                        state.translator.error("upstream stream failed"),
+                    ));
                     state.closing = true;
                 }
                 None => {
-                    match state.decoder.finish() {
-                        Some(event) if event.trim() != "[DONE]" => {
-                            let translated = state.translator.chunk(event.trim(), &state.model);
-                            if !translated.is_empty() {
-                                state.pending.push_back(Bytes::from(translated));
-                            }
+                    // A residual frame means the body was cut mid-frame; fail
+                    // closed even when a completion marker was already seen.
+                    let terminal = match state.decoder.finish() {
+                        crate::stream::End::Truncated { .. } => state
+                            .translator
+                            .error("upstream stream ended inside an incomplete frame"),
+                        crate::stream::End::Clean if state.completed => {
+                            state.translator.finish(&state.model)
                         }
-                        _ => {}
-                    }
-                    state
-                        .pending
-                        .push_back(Bytes::from(state.translator.finish(&state.model)));
+                        crate::stream::End::Clean => state
+                            .translator
+                            .error("upstream stream ended before a completion signal"),
+                    };
+                    state.pending.push_back(Bytes::from(terminal));
                     state.closing = true;
                 }
             }

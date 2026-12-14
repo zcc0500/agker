@@ -23,12 +23,28 @@ const $=id=>document.getElementById(id), now=Date.now();let cid=null,failRelatio
 const tasks=[{id:'task-a',title:'相同标题',status:'review',agent:'claude',updated_at:now,dependencies:[],events:[]},{id:'task-b',title:'相同标题',status:'pending',agent:'claude',updated_at:now,dependencies:[],events:[]}];
 const conversations=[{id:'old',title:'第一轮执行',agent:'claude',archived:false,updated_at:now-3000},{id:'new',title:'重做执行',agent:'claude',archived:false,updated_at:now},{id:'other',title:'另一任务讨论',agent:'claude',archived:false,updated_at:now},{id:'plain',title:'相同标题',agent:'claude',archived:false,updated_at:now}];
 const links=[{taskId:'task-a',conversationId:'old',runId:'attempt-1',kind:'execution',source:'task_audit',createdAt:now-3000,conversationExists:true},{taskId:'task-a',conversationId:'new',runId:'attempt-2',kind:'execution',source:'task_audit',createdAt:now-2000,conversationExists:true},{taskId:'task-a',conversationId:'new',runId:'attempt-3',kind:'execution',source:'task_audit',createdAt:now-1000,conversationExists:true},{taskId:'task-a',conversationId:'deleted',runId:'attempt-gone',kind:'execution',source:'task_audit',createdAt:now-500,conversationExists:false},{taskId:'task-b',conversationId:'other',runId:null,kind:'discussion',source:'explicit',createdAt:now,conversationExists:true}];
-const requests=[];window.fixture={requests};
+const requests=[];window.fixture={requests,pendingExplanations:null,
+  addPreflightTasks:()=>tasks.push(
+    {id:'preflight',title:'预检目标',status:'ready',agent:'claude',plan:'fixture plan',updated_at:now,dependencies:['dep','missing-dep'],events:[]},
+    {id:'dep',title:'<strong>前置检查</strong>',status:'review',updated_at:now},
+  ),
+  finishDependencies:()=>{tasks.find(t=>t.id==='dep').status='done';tasks.push({id:'missing-dep',title:'恢复的前置任务',status:'done',updated_at:now})},
+  switchConversation:id=>{cid=id},
+};
 async function rpc(method,p={}){requests.push({method,...p});switch(method){
 case 'conversations.list':return structuredClone(conversations);
 case 'conversations.search':{const results=conversations.filter(c=>(c.title+(c.id==='old'?'消息关键字':'')).includes(p.query));if(p.query==='慢搜索')await new Promise(resolve=>setTimeout(resolve,600));return {results:structuredClone(results)}}
 case 'tasks.list':return structuredClone(tasks);
 case 'tasks.get':return structuredClone(tasks.find(t=>t.id===p.id));
+ case 'tasks.explain':{
+   if(window.fixture.pendingExplanations&&p.id==='preflight')return new Promise(resolve=>window.fixture.pendingExplanations.push(resolve));
+   if(window.fixture.failExplain)throw Error('fixture preflight unavailable');
+   if(window.fixture.explanation)return structuredClone(window.fixture.explanation);
+   const {id,status,dependencies=[]}=tasks.find(t=>t.id===p.id);
+   const blockedDependencies=status==='ready'?dependencies.filter(id=>!tasks.some(t=>t.id===id&&t.status==='done')):[];
+   const reason=status!=='ready'?'status_not_ready':blockedDependencies.length?'dependencies_not_done':null;
+   return {taskId:id,status,storeStartable:reason===null,reason,blockedDependencies,missingProjectId:null};
+ }
 case 'tasks.conversations':if(failRelations){failRelations=false;throw Error('fixture relation unavailable')}return {links:structuredClone(links.filter(l=>!p.taskId||l.taskId===p.taskId))};
 case 'projects.list':return [{id:'p',name:'测试项目'}];case 'agents.list':return [{id:'claude',installed:true,capabilities:{conversationAdapter:true}}];case 'conversations.configuration':return {projectId:'p'};
 case 'conversations.run':return {run:null};case 'conversations.watch':return {events:[],hasMore:false,run:null};case 'conversations.unwatch':return {};
@@ -43,6 +59,7 @@ const board=createTaskBoard($('board'),rpc,notify,open,{currentConversationId:()
 const list=createConversationList({root:$('conversations'),search:$('conversation-search'),rpc,currentId:()=>cid,open,openTask:id=>board.open(id),changed:()=>{},removed:()=>{},notify});
 $('prompt').oninput=()=>feed.saveDraft(cid,$('prompt').value);
 $('reconnect').onclick=async()=>{feed.disconnected();list.set(await rpc('conversations.list'));await list.refresh();if(cid)await feed.load(cid,{reconnect:true})};$('refresh').onclick=()=>list.refresh();$('relation-error').onclick=()=>{failRelations=true;void list.refresh()};
+Object.assign(window.fixture,{openTask:board.open,refreshBoard:board.refresh});
 await Promise.all([list.refresh(),board.refresh()]);const saved=localStorage.getItem('agker.activeConversation');if(conversations.some(c=>c.id===saved))await open(saved);document.body.dataset.ready='true';
 </script></body></html>`
 const server=http.createServer(async(req,res)=>{
@@ -71,6 +88,69 @@ try{
   assert.equal(await group('task-b').locator('.conversation-row[data-id=other]').count(),1,'same task title does not merge IDs')
   assert.equal(await page.locator('[data-group-key=unlinked] .conversation-row[data-id=plain]').count(),1,'matching title never implies ownership')
   await row('old').click();await page.locator('#prompt').fill('第一轮草稿')
+  const result=page.locator('#task-explain-result'), refreshExplain=page.locator('#task-explain-refresh')
+  const explainShows=text=>page.waitForFunction(text=>document.getElementById('task-explain-result').textContent.includes(text),text)
+  const pass={taskId:'preflight',status:'ready',storeStartable:true,reason:null,blockedDependencies:[],missingProjectId:null}
+  await page.evaluate(()=>{window.fixture.addPreflightTasks();return window.fixture.refreshBoard()})
+  await page.locator('#board').getByRole('button',{name:'预检目标',exact:true}).click()
+  await explainShows('前置任务尚未验收')
+  assert.ok((await result.innerText()).includes('<strong>前置检查</strong>、missing-dep'),'dependency names are literal text; missing names fall back to IDs')
+  assert.equal(await result.locator('strong').count(),0)
+  await page.locator('#task-reason').fill('保留未保存的验收意见')
+  await page.evaluate(()=>window.fixture.finishDependencies())
+  await refreshExplain.click();await explainShows('仅存储条件满足')
+  assert.match(await result.innerText(),/不代表 CLI 已安装、认证通过或模型就绪/)
+  assert.equal(await page.locator('#task-reason').inputValue(),'保留未保存的验收意见')
+  assert.equal(await refreshExplain.evaluate(button=>document.activeElement===button),true)
+  await page.evaluate(()=>window.fixture.refreshBoard())
+  assert.equal(await page.locator('#task-reason').inputValue(),'保留未保存的验收意见','board refresh preserves dirty form draft')
+
+  await page.evaluate(()=>{window.fixture.failExplain=true})
+  await refreshExplain.click();await explainShows('读取失败，暂无法确认')
+  await page.evaluate(()=>{window.fixture.failExplain=false})
+  for(const [patch,text] of [
+    [{storeStartable:false,reason:'no_approved_plan'},'没有已批准的执行计划'],
+    [{storeStartable:false,reason:'project_reference_missing',missingProjectId:'gone-project'},'绑定的项目不存在（gone-project）'],
+    [{reason:'future_code'},'无法识别'],
+    [{blockedDependencies:null},'无法识别'],
+    [{status:'pending'},'状态与任务详情不一致'],
+    [{taskId:'task-b'},'无法识别'],
+  ]){
+    await page.evaluate(dto=>{window.fixture.explanation=dto},{...pass,...patch})
+    await refreshExplain.click();await explainShows(text)
+    assert.doesNotMatch(await result.innerText(),/仅存储条件满足/)
+  }
+  assert.equal(await page.locator('[data-action="tasks.run"]').isEnabled(),true,'preflight is not a run authorization gate')
+  const deliver=(dto=pass,index=0)=>page.evaluate(async ({dto,index})=>{
+    window.fixture.pendingExplanations.splice(index,1)[0](dto)
+    // Drain the fixture RPC's promise chain before inspecting the DOM.
+    await new Promise(resolve=>setTimeout(resolve,0))
+  },{dto,index})
+  await page.evaluate(()=>{window.fixture.explanation=null;window.fixture.pendingExplanations=[]})
+  await refreshExplain.click()
+  await page.evaluate(()=>window.fixture.openTask('task-b'))
+  const pendingText='无法启动：任务当前为「待规划」，尚不处于可执行状态。'
+  await explainShows(pendingText)
+  await deliver()
+  assert.equal(await result.innerText(),pendingText,'late result must not overwrite another task')
+
+  await page.evaluate(()=>window.fixture.openTask('preflight'))
+  await explainShows('正在读取启动预检')
+  await page.evaluate(()=>window.fixture.switchConversation('other'))
+  await deliver();await explainShows('会话已切换')
+  await refreshExplain.click();await refreshExplain.click()
+  await deliver({...pass,storeStartable:false,reason:'no_approved_plan'},1)
+  await explainShows('没有已批准的执行计划')
+  await deliver()
+  assert.match(await result.innerText(),/没有已批准的执行计划/,'an older refresh must not overwrite the latest result')
+  await refreshExplain.click()
+  await page.locator('#task-detail-close').click()
+  await deliver()
+  assert.equal(await page.locator('.task-detail').isVisible(),false)
+  assert.doesNotMatch(await result.textContent(),/仅存储条件满足/,'late success must not appear after close')
+  const mutations=await page.evaluate(()=>window.fixture.requests.filter(r=>['tasks.run','tasks.approve'].includes(r.method)))
+  assert.deepEqual(mutations,[],'opening or refreshing preflight must not start or approve anything')
+  await page.evaluate(()=>{window.fixture.pendingExplanations=null;window.fixture.switchConversation('old')})
   await row('new').click();await page.locator('#prompt').fill('重做草稿')
   await row('old').click();assert.equal(await page.locator('#prompt').inputValue(),'第一轮草稿')
   await page.locator('#reconnect').click();await page.waitForFunction(()=>document.querySelector('#conversation-run-state').dataset.state==='ready')

@@ -1,6 +1,7 @@
 //! Gateway-owned turns. Persistence is the replay queue; sockets hold only cursors.
 use super::{App, data_home, node_env, private_bin, resolve_route, workspace};
 use agker_agents::{Provider, TurnEvent, TurnSpec, locate, run_claude_turn};
+use agker_protocol::methods;
 use agker_store::{
     conversation::{ChatClaim, ChatError},
     task_workflow::{TaskEdit, TaskWorkflowError},
@@ -133,6 +134,7 @@ pub fn handles(method: &str) -> bool {
             | "tasks.run"
             | "tasks.delegate"
             | "tasks.setStatus"
+            | methods::TASKS_EXPLAIN
     )
 }
 
@@ -246,6 +248,13 @@ pub fn dispatch(app: &App, method: &str, p: &Value, watches: &Watches) -> RpcRes
             .create_task_detailed(&edit, optional(p, "parentId")?, &deps)
             .map_err(task_error)?;
         return Ok(json!(details));
+    }
+    if method == methods::TASKS_EXPLAIN {
+        // Read-only preview: no run, no event, no task update and no CLI launch.
+        // The real claim (tasks.run) re-decides inside its own immediate transaction.
+        let id = field(p, "id")?;
+        let explanation = store.task_explain(id).map_err(task_error)?;
+        return Ok(json!(explanation));
     }
     let id = field(p, "id")?;
     let result = match method {
@@ -796,3 +805,226 @@ pub async fn squad_send(app: &App, p: &Value, watches: &Watches) -> RpcResult {
 #[cfg(all(test, unix))]
 #[path = "conversation_runtime_tests.rs"]
 mod tests;
+
+/// Cross-platform gateway tests for the read-only `tasks.explain` preview.
+/// They need no fake CLI: a preview must never launch one, and every refusal
+/// below is decided by the store before any execution could start.
+#[cfg(test)]
+mod explain_tests {
+    use super::*;
+    use agker_store::Store;
+
+    const TOKEN: &str = "explain-fixture-token";
+
+    fn app() -> App {
+        App {
+            port: 0,
+            token: Arc::new(TOKEN.into()),
+            public_dir: Arc::new(String::new()),
+            store: Arc::new(Mutex::new(Store::open_memory().unwrap())),
+            proxy: Arc::new(Mutex::new(None)),
+            installing: Arc::new(Mutex::new(Default::default())),
+            commands: agker_agentd::commands::CommandManager::default(),
+            turn_fixture: None,
+        }
+    }
+
+    fn raw(app: &App, method: &str, p: Value) -> RpcResult {
+        dispatch(app, method, &p, &Arc::new(Mutex::new(HashMap::new())))
+    }
+
+    fn call(app: &App, method: &str, mut p: Value) -> RpcResult {
+        p["token"] = json!(TOKEN);
+        raw(app, method, p)
+    }
+
+    fn snapshot(app: &App, id: &str) -> String {
+        let store = app.store.lock().unwrap();
+        format!("{:?}", store.task_details(id).unwrap())
+    }
+
+    fn conversations(app: &App) -> usize {
+        app.store
+            .lock()
+            .unwrap()
+            .list_conversations()
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn explain_is_routed_and_requires_the_session_token() {
+        assert!(handles(methods::TASKS_EXPLAIN));
+        let app = app();
+        for params in [
+            json!({}),
+            json!({"token": "wrong"}),
+            json!({"token": "wrong", "id": "missing"}),
+        ] {
+            let error = raw(&app, methods::TASKS_EXPLAIN, params).unwrap_err();
+            assert_eq!(error.0, -32010);
+            assert_eq!(error.1, "session token required");
+        }
+        assert_eq!(
+            call(&app, methods::TASKS_EXPLAIN, json!({})).unwrap_err().0,
+            -32602,
+            "id is required"
+        );
+        let error = call(&app, methods::TASKS_EXPLAIN, json!({"id": "missing"})).unwrap_err();
+        assert_eq!(error.0, -32001);
+        // A refused preview created nothing.
+        assert!(app.store.lock().unwrap().list_tasks().unwrap().is_empty());
+        assert_eq!(conversations(&app), 0);
+    }
+
+    #[test]
+    fn explain_previews_blocked_and_released_tasks_without_launching_anything() {
+        let app = app();
+        let dependency = call(
+            &app,
+            "tasks.create",
+            json!({"title": "first", "agent": "claude"}),
+        )
+        .unwrap();
+        let dependency_id = dependency["id"].as_str().unwrap().to_string();
+        let task = call(
+            &app,
+            "tasks.create",
+            json!({"title": "second", "agent": "claude", "dependencies": [dependency_id.clone()]}),
+        )
+        .unwrap();
+        let id = task["id"].as_str().unwrap().to_string();
+        call(
+            &app,
+            "tasks.submitPlan",
+            json!({"id": id, "plan": "approved scope"}),
+        )
+        .unwrap();
+        call(&app, "tasks.approve", json!({"id": id})).unwrap();
+
+        let before = snapshot(&app, &id);
+        let blocked = call(&app, methods::TASKS_EXPLAIN, json!({"id": id})).unwrap();
+        assert_eq!(blocked["taskId"], json!(id));
+        assert_eq!(blocked["status"], json!("ready"));
+        assert_eq!(blocked["storeStartable"], json!(false));
+        assert_eq!(blocked["reason"], json!("dependencies_not_done"));
+        assert_eq!(blocked["blockedDependencies"], json!([dependency_id]));
+        assert_eq!(blocked["missingProjectId"], json!(null));
+        // No run, no event, no task update, no conversation and no CLI launch.
+        assert_eq!(snapshot(&app, &id), before);
+        assert_eq!(conversations(&app), 0);
+
+        // The preview and the real start refuse for the same reason.
+        let error = call(&app, "tasks.run", json!({"id": id})).unwrap_err();
+        assert_eq!(error.0, -32602);
+        assert!(error.1.contains("dependencies are not done"), "{error:?}");
+        assert_eq!(conversations(&app), 0);
+
+        // Finish the dependency through the store, then preview again.
+        {
+            let store = app.store.lock().unwrap();
+            store
+                .task_submit_plan(&dependency_id, "approved scope")
+                .unwrap();
+            store
+                .task_approve(&dependency_id, "test-user", None)
+                .unwrap();
+            let run = store.task_start(&dependency_id).unwrap();
+            store
+                .task_submit_review(&dependency_id, &run.run_id, "evidence")
+                .unwrap();
+            store
+                .task_accept(&dependency_id, "test-user", None)
+                .unwrap();
+        }
+        let released = call(&app, methods::TASKS_EXPLAIN, json!({"id": id})).unwrap();
+        assert_eq!(released["storeStartable"], json!(true));
+        assert_eq!(released["reason"], json!(null));
+        assert!(
+            released["blockedDependencies"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        // storeStartable is a store fact only; the preview still claimed nothing.
+        let details = app
+            .store
+            .lock()
+            .unwrap()
+            .task_details(&id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(details.status, "ready");
+        assert!(details.current_run_id.is_none());
+        assert_eq!(conversations(&app), 0);
+    }
+
+    #[test]
+    fn a_startable_preview_does_not_authorize_a_later_start() {
+        let app = app();
+        let task = call(
+            &app,
+            "tasks.create",
+            json!({"title": "race", "agent": "claude"}),
+        )
+        .unwrap();
+        let id = task["id"].as_str().unwrap().to_string();
+        call(
+            &app,
+            "tasks.submitPlan",
+            json!({"id": id, "plan": "approved scope"}),
+        )
+        .unwrap();
+        call(&app, "tasks.approve", json!({"id": id})).unwrap();
+        assert_eq!(
+            call(&app, methods::TASKS_EXPLAIN, json!({"id": id})).unwrap()["storeStartable"],
+            json!(true)
+        );
+
+        // The state changes after the preview; the real start re-decides for itself.
+        call(
+            &app,
+            "tasks.cancel",
+            json!({"id": id, "reason": "changed my mind"}),
+        )
+        .unwrap();
+        let error = call(&app, "tasks.run", json!({"id": id})).unwrap_err();
+        assert_eq!(error.0, -32602);
+        assert!(
+            error.1.contains("cannot start task in state cancelled"),
+            "{error:?}"
+        );
+        let after = call(&app, methods::TASKS_EXPLAIN, json!({"id": id})).unwrap();
+        assert_eq!(after["storeStartable"], json!(false));
+        assert_eq!(after["reason"], json!("status_not_ready"));
+        assert_eq!(conversations(&app), 0);
+
+        // A human rejection is never weakened by a preview.
+        let rejected = call(
+            &app,
+            "tasks.create",
+            json!({"title": "rejected", "agent": "claude"}),
+        )
+        .unwrap();
+        let rejected_id = rejected["id"].as_str().unwrap().to_string();
+        call(
+            &app,
+            "tasks.submitPlan",
+            json!({"id": rejected_id, "plan": "scope"}),
+        )
+        .unwrap();
+        call(
+            &app,
+            "tasks.reject",
+            json!({"id": rejected_id, "reason": "wrong scope"}),
+        )
+        .unwrap();
+        let explained = call(&app, methods::TASKS_EXPLAIN, json!({"id": rejected_id})).unwrap();
+        assert_eq!(explained["status"], json!("rejected"));
+        assert_eq!(explained["storeStartable"], json!(false));
+        assert_eq!(explained["reason"], json!("status_not_ready"));
+        assert!(call(&app, "tasks.run", json!({"id": rejected_id})).is_err());
+        assert!(call(&app, "tasks.approve", json!({"id": rejected_id})).is_err());
+        assert_eq!(conversations(&app), 0);
+    }
+}
