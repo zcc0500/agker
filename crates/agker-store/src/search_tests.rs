@@ -119,11 +119,102 @@ fn search_orders_by_updated_at_descending_and_respects_the_limit() {
             .unwrap();
         ids.push(conversation.id);
     }
+    // Pin explicit updated_at values: the production ORDER BY is updated_at DESC with an id
+    // tie-break, so neither a wall-clock read (all five rows can share one millisecond) nor a
+    // random conversation id may decide the asserted order. The offsets are a fixed
+    // permutation of the insertion order, so neither "newest row first" nor "oldest row first"
+    // reproduces the expected sequence: only real updated_at sorting can pass.
+    const UPDATED_AT_OFFSETS_MS: [i64; 5] = [2_000, 0, 4_000, 1_000, 3_000];
+    let base = 1_700_000_000_000i64;
+    let mut by_updated_at: Vec<(i64, String)> = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        let updated_at = base + UPDATED_AT_OFFSETS_MS[index];
+        store
+            .conn
+            .execute(
+                "UPDATE conversations SET updated_at=?1 WHERE id=?2",
+                params![updated_at, id],
+            )
+            .unwrap();
+        by_updated_at.push((updated_at, id.clone()));
+    }
+    // The expected sequence comes from the ordering contract itself (newest updated_at first),
+    // not from the insertion loop.
+    by_updated_at.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    let expected_ids: Vec<&str> = by_updated_at.iter().map(|(_, id)| id.as_str()).collect();
+    let expected_updated_at: Vec<i64> = by_updated_at.iter().map(|(stamp, _)| *stamp).collect();
+
+    let insertion_order: Vec<&str> = ids.iter().map(|id| id.as_str()).collect();
+    let mut reverse_insertion_order = insertion_order.clone();
+    reverse_insertion_order.reverse();
+    assert_ne!(
+        expected_ids, insertion_order,
+        "fixture must not make insertion order look like updated_at DESC"
+    );
+    assert_ne!(
+        expected_ids, reverse_insertion_order,
+        "fixture must not make reverse insertion order look like updated_at DESC"
+    );
+
+    let all = store.search_conversations("keyword", 100).unwrap();
+    assert_eq!(all.len(), 5);
+    let ordered_ids: Vec<&str> = all.iter().map(|hit| hit.id.as_str()).collect();
+    assert_eq!(
+        ordered_ids, expected_ids,
+        "hits must follow updated_at DESC"
+    );
+    let ordered_updated_at: Vec<i64> = all.iter().map(|hit| hit.updated_at).collect();
+    assert_eq!(ordered_updated_at, expected_updated_at);
+    assert!(
+        ordered_updated_at.windows(2).all(|pair| pair[0] > pair[1]),
+        "updated_at must be strictly descending, got {ordered_updated_at:?}"
+    );
+
     let hits = store.search_conversations("keyword", 2).unwrap();
     assert_eq!(hits.len(), 2);
-    assert_eq!(hits[0].id, ids[4], "newest message first");
-    assert!(hits[0].updated_at >= hits[1].updated_at);
-    assert_eq!(store.search_conversations("keyword", 100).unwrap().len(), 5);
+    let limited_ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
+    assert_eq!(
+        limited_ids,
+        expected_ids[..2].to_vec(),
+        "the limit must keep the two newest updated_at"
+    );
+}
+
+#[test]
+fn search_breaks_updated_at_ties_by_conversation_id_ascending() {
+    let store = Store::open_memory().unwrap();
+    let mut ids = Vec::new();
+    for index in 0..4 {
+        let conversation = store
+            .create_conversation(&format!("tied {index}"), None)
+            .unwrap();
+        store
+            .append_message(&conversation.id, "user", "shared keyword")
+            .unwrap();
+        ids.push(conversation.id);
+    }
+    // One shared updated_at leaves only the documented id tie-break to order the hits.
+    let tied = 1_700_000_000_000i64;
+    for id in &ids {
+        store
+            .conn
+            .execute(
+                "UPDATE conversations SET updated_at=?1 WHERE id=?2",
+                params![tied, id],
+            )
+            .unwrap();
+    }
+    let mut expected = ids.clone();
+    expected.sort();
+    let hits = store.search_conversations("keyword", 10).unwrap();
+    assert_eq!(hits.len(), 4);
+    assert!(hits.iter().all(|hit| hit.updated_at == tied));
+    let ordered: Vec<String> = hits.iter().map(|hit| hit.id.clone()).collect();
+    assert_eq!(ordered, expected, "id ascending within one updated_at");
+    // The limit must cut that same deterministic order instead of an arbitrary pair.
+    let limited = store.search_conversations("keyword", 2).unwrap();
+    let limited_ids: Vec<String> = limited.iter().map(|hit| hit.id.clone()).collect();
+    assert_eq!(limited_ids, expected[..2].to_vec());
 }
 
 #[test]
