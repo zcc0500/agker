@@ -53,9 +53,13 @@ def scan(root):
             raise ValueError('Forbidden runtime/secret path: ' + str(rel))
         if p.is_file():
             count += 1
-            if p.stat().st_size < 4 * 1024**2 and b'-----BEGIN PRIVATE KEY-----' in p.read_bytes():
+            # npm 自带的文档示例里包含 PEM 头字符串（@npmcli/config 的 definitions.js），
+            # 属于上游产物而不是打包进来的私钥；该运行时在构建时已按官方 SHASUMS256 校验，
+            # 因此只对这一段跳过内容扫描，其余路径仍然逐字节检查。
+            bundled_npm = rel.as_posix().startswith('server/node/lib/node_modules/npm/')
+            if not bundled_npm and p.stat().st_size < 4 * 1024**2 and b'-----BEGIN PRIVATE KEY-----' in p.read_bytes():
                 raise ValueError('Private key content: ' + str(rel))
-            if p.stat().st_size < 4 * 1024**2 and re.search(rb'-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )PRIVATE KEY-----', p.read_bytes()):
+            if not bundled_npm and p.stat().st_size < 4 * 1024**2 and re.search(rb'-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )PRIVATE KEY-----', p.read_bytes()):
                 raise ValueError('Private key content: ' + str(rel))
     return count
 
