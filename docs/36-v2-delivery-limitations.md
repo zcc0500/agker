@@ -19,12 +19,38 @@
 
 ## 2. 验证状态与待验证项
 
-- **已验证范围**：本地网关 + 确定性夹具 + 本地 Chromium 回归（见 [34-round2-integration-acceptance.md](34-round2-integration-acceptance.md) 与门禁脚本）。夹具 CLI 不等于真实 Agent，假上游不等于真实供应商。
-- **Linux 仍待验证**：Unix 进程组终止与有界等待尚未在 Linux 实测。
-- **FPK 仍待验证**：本轮未在 Linux/fnOS 环境完成 FPK 打包、安装、保数据升级与回滚验证；不得把本地夹具验收表述为 FPK 或 NAS 已验收。
-- **真实环境仍待验证**：真实供应商账号、真实 Agent 长任务取消表现、真手机浏览器等未在本轮覆盖。
+- **已在 Linux 验证（GitHub Actions `agker-v2-fpk` run 49574444750，commit `b0b53cf`）**：`scripts/verify.sh`（cargo fmt、严格 clippy `-D warnings`、`cargo test --workspace`、前端 JS 语法、5 组 Node 单测、包检查器正反例、shell 语法）全部通过；`scripts/test-browser.sh` 全量浏览器门禁通过；`tests/chat-stop-ui.mjs` 通过；Unix 取消与进程组用例通过。
+- **取消机制已在 Linux 验证**：`cargo test -p agker-web cancellation_tests`（20 项）与 `cargo test -p agker-agents` 在 ubuntu-24.04 全部通过。
+- **FPK 已构建并通过隔离审计**：在 Debian 12（glibc 2.36）容器内以 `AGKER_NOSIGN=1` 构建 0.1.11-2，`scripts/package-check.sh` 与 `scripts/test-package-lifecycle.py`（预安装不建用户数据、启动/状态/幂等、停止、数据与 npm 全局保留、升级备份、已保存端口、活跃锁拒绝、陈旧 PID 保护、平铺布局复用、冲突拒绝、卸载保留数据）全部通过，内置 Node 运行时可用。
+- **Windows 侧唯一已知失败**：`cargo test -p agker-web` 的 `tests::node_env_prepends_runtime_dirs` 断言 Linux 风格 PATH / LD_LIBRARY_PATH，只在 Windows 失败；Linux 通过。
+- **仍未验证（不得声称已验收）**：
+  - fnOS 真机安装、升级与回滚：本机到 fnOS 测试机的 SSH 通道当前不可用（Git for Windows 缺 `connect.exe`；代理 CONNECT 返回 200 但收不到 SSH banner），因此该 FPK 尚未在 fnOS 实装。
+  - 真实 Agent/CLI 进程被终止的端到端行为：Linux CI 使用隔离 fixture，不等同真实供应商进程。
+  - 真实供应商账号、真手机浏览器等真实环境行为。
+  - 签名与正式发布流程（本包始终为未签名测试包）。
 
-## 3. 文案与交付纪律
+## 3. 未签名 FPK（0.1.11-2）
+
+| 项 | 值 |
+| --- | --- |
+| 文件 | `agker-0.1.11-2-x86.fpk` |
+| 大小 | 52,885,385 字节 |
+| SHA256 | `c088a5011e35a8bf3f805879ce10c414242fb253ce312c9732bbf40743df65f8` |
+| 构建 commit | `b0b53cf13ab58528a823a3e0d1891f1386ccbdcf` |
+| 工作流 | GitHub Actions `agker-v2-fpk` run 49574444750，任务分支 `antumi/60d4e1f1-agker-v2-antumi-t3-code-orca` |
+| 构建环境 | Debian 12 容器（glibc 2.36）、Rust 1.100.1、fnpack 1.3.3（SHA256 `1464d6aa9b995ebecb263c5ec60f0f4a7cbf45e0ce887836755fd65abd647d1e`）、内置官方 Node 22.24.0 |
+| 二进制 glibc 上限 | `GLIBC_2.34`（不高于 fnOS / Debian 12 的 2.36） |
+| 签名 | 无（`AGKER_NOSIGN=1`），仅供测试，不得当作正式发布包 |
+
+安装方式（测试用途）：
+
+1. 在该次 Actions 运行的 artifact `agker-v2-fpk-49574444750` 中下载解压，取 `agker-0.1.11-2-x86.fpk` 与同名 `.sha256`。
+2. 先核对哈希：`sha256sum -c agker-0.1.11-2-x86.fpk.sha256`。
+3. fnOS 应用中心使用「手动安装 / 本地安装」选择该 FPK；未签名包会有安全提示，属预期。
+4. 不要覆盖或干扰官方 agker 服务的安装目录与 `AGKER_HOME`；安装前确认目标机不是同一个实例。
+5. fnOS 实机安装尚未验证；若失败请保留安装日志与 `/vol1/@appcenter/agker` 之外的安装路径信息。
+
+## 4. 文案与交付纪律
 
 界面、验收报告与交付说明涉及取消时，使用准确表述：
 
@@ -33,7 +59,7 @@
 - squad：已请求结束当前步骤后停止；当前步骤允许自然完成，当前进程可能仍在运行。
 - 通用：不要写「真实进程已停」「已强杀」「已中断当前步骤」；如未实测 Linux/FPK，明确标注「Linux/FPK 仍待验证」。
 
-## 4. 相关入口
+## 5. 相关入口
 
 - 会话取消契约：[35-conversation-cancel-contract.md](35-conversation-cancel-contract.md)
 - 协作合同：[22-collaboration-contract.md](22-collaboration-contract.md)
