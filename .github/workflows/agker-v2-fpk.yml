@@ -1,5 +1,6 @@
 ﻿# Agker v2 Linux 门禁 + 未签名 FPK 构建（GitHub 托管 ubuntu-24.04）。
 # 只读权限：不发布 Release、不签名、不使用 secrets、不向 NAS 安装。
+# FPK 在 Debian 12 容器内构建（glibc 2.36，与 fnOS 同代），避免 ubuntu-24.04 的 glibc 2.39 产物在 fnOS 上无法运行。
 # 本文件存在不代表门禁通过；一切以 GitHub 上真实运行结果为准。
 name: agker-v2-fpk
 
@@ -202,11 +203,11 @@ jobs:
           retention-days: 14
 
   fpk:
-    name: Build unsigned FPK (fnpack 1.3.3, Node 22.24.0)
+    name: Build unsigned FPK (Debian 12, fnpack 1.3.3, Node 22.24.0)
     needs: gates
     if: always() && !cancelled()
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Checkout source (read-only, no persisted credentials)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -219,122 +220,51 @@ jobs:
           set -euo pipefail
           mkdir -p "$ARTIFACT_DIR/tmp"
 
-      - name: Install package build dependencies
+      - name: Build and audit the package inside Debian 12 (glibc 2.36)
+        id: build_fpk
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config patchelf xz-utils file binutils
-        timeout-minutes: 15
-
-      - name: Install pinned Rust toolchain
-        run: |
-          set -euo pipefail
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf \
-              https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init \
-              -o "$RUNNER_TEMP/rustup-init"
-            chmod +x "$RUNNER_TEMP/rustup-init"
-            "$RUNNER_TEMP/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.cargo/bin:$PATH"
-          fi
-          rustup toolchain install "$AGKER_RUST_TOOLCHAIN" --profile minimal
-          rustup default "$AGKER_RUST_TOOLCHAIN"
-          rustc --version
-        timeout-minutes: 20
-
-      - name: Set up Node 22 (lifecycle test only)
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Install pinned fnpack (official binary, SHA256 verified)
-        run: |
-          set -euo pipefail
-          BIN="$RUNNER_TEMP/bin"
-          mkdir -p "$BIN"
-          URL="https://static2.fnnas.com/fnpack/fnpack-$FNPACK_VERSION-linux-amd64"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$URL" -o "$BIN/fnpack"
-          actual="$(sha256sum "$BIN/fnpack" | awk '{print $1}')"
-          if [ "$actual" != "$FNPACK_SHA256" ]; then
-            printf 'fnpack SHA256 mismatch: got %s expected %s\n' "$actual" "$FNPACK_SHA256" >&2
-            exit 1
-          fi
-          chmod +x "$BIN/fnpack"
-          echo "$BIN" >> "$GITHUB_PATH"
-          "$BIN/fnpack" --version || "$BIN/fnpack" -v || true
-        timeout-minutes: 10
-
-      - name: Install official Node runtime for packaging (SHASUMS256 verified)
-        run: |
-          set -euo pipefail
-          RUNTIME="$RUNNER_TEMP/node-runtime"
-          BASE="https://nodejs.org/dist/v$NODE_RUNTIME_VERSION"
-          TARBALL="node-v$NODE_RUNTIME_VERSION-linux-x64.tar.xz"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$BASE/SHASUMS256.txt" -o "$RUNNER_TEMP/SHASUMS256.txt"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$BASE/$TARBALL" -o "$RUNNER_TEMP/$TARBALL"
-          ( cd "$RUNNER_TEMP" && grep " $TARBALL\$" SHASUMS256.txt > node.sha256 && sha256sum -c node.sha256 )
-          mkdir -p "$RUNTIME"
-          tar -xJf "$RUNNER_TEMP/$TARBALL" -C "$RUNTIME" --strip-components=1
-          test -x "$RUNTIME/bin/node"
-          test -f "$RUNTIME/lib/node_modules/npm/bin/npm-cli.js"
-          "$RUNTIME/bin/node" --version
-          echo "AGKER_NODE_SOURCE=$RUNTIME" >> "$GITHUB_ENV"
-          sha256sum "$RUNNER_TEMP/$TARBALL" | tee "$ARTIFACT_DIR/node-runtime.sha256"
-        timeout-minutes: 15
-
-      - name: Build unsigned FPK with fpk/build.sh
-        run: |
-          set -euo pipefail
-          export AGKER_NOSIGN=1
-          export AGKER_NODE_SOURCE="$RUNNER_TEMP/node-runtime"
-          export AGKER_DELIVER_DIR="$GITHUB_WORKSPACE/deliver"
-          mkdir -p "$AGKER_DELIVER_DIR"
+          mkdir -p "$ARTIFACT_DIR" deliver
           set +e
-          bash fpk/build.sh "$PKG_VERSION" 2>&1 | tee "$ARTIFACT_DIR/fpk-build.log"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE":/work \
+            -w /work \
+            -e PKG_VERSION -e FNPACK_VERSION -e FNPACK_SHA256 \
+            -e NODE_RUNTIME_VERSION -e AGKER_RUST_TOOLCHAIN \
+            debian:12 bash -c 'bash /work/scripts/ci-fpk-debian12.sh' \
+            2>&1 | tee "$ARTIFACT_DIR/fpk-build.log"
           code=${PIPESTATUS[0]}
           set -e
-          printf 'fpk/build.sh exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/fpk-build.log"
-          if [ "$code" -ne 0 ]; then
-            echo "FPK_BUILD_FAILED=1" >> "$GITHUB_ENV"
-          fi
-        timeout-minutes: 40
+          printf 'fpk build (debian 12) exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/fpk-build.log"
+          exit "$code"
+        timeout-minutes: 60
 
-      - name: Audit package and run isolated lifecycle
+      - name: Record FPK identity and enforce the fnOS glibc floor
         run: |
           set -euo pipefail
           PKG="$GITHUB_WORKSPACE/deliver/agker-$PKG_VERSION-x86.fpk"
-          {
-            if [ ! -f "$PKG" ]; then
-              printf 'missing package: %s\n' "$PKG"
-              exit 1
-            fi
-            bash scripts/package-check.sh "$PKG"
-            python3 -I scripts/test-package-lifecycle.py "$PKG"
-          } 2>&1 | tee "$ARTIFACT_DIR/package-audit.log"
-        timeout-minutes: 20
-
-      - name: Record FPK identity (size, SHA256, build commit, glibc floor)
-        run: |
-          set -euo pipefail
-          PKG="$GITHUB_WORKSPACE/deliver/agker-$PKG_VERSION-x86.fpk"
+          [ -f "$PKG" ] || { printf 'missing package: %s\n' "$PKG"; exit 1; }
+          max_glibc="$(objdump -T "$GITHUB_WORKSPACE/target/release/agker" \
+            | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1 | sed 's/GLIBC_//')"
           {
             printf 'commit: %s\n' "$GITHUB_SHA"
             printf 'workflow_run: %s\n' "$GITHUB_RUN_ID"
             printf 'version: %s\n' "$PKG_VERSION"
             printf 'signing: unsigned (AGKER_NOSIGN=1)\n'
+            printf 'build_os: debian 12 (glibc 2.36)\n'
             printf 'fnpack: %s sha256=%s\n' "$FNPACK_VERSION" "$FNPACK_SHA256"
             printf 'node_runtime: %s\n' "$NODE_RUNTIME_VERSION"
             stat -c 'size_bytes: %s' "$PKG"
-            sha256sum "$PKG" | tee "$GITHUB_WORKSPACE/deliver/agker-$PKG_VERSION-x86.fpk.sha256"
-            printf 'max_glibc_symbol: %s\n' "$(objdump -T "$GITHUB_WORKSPACE/target/release/agker" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
-          } 2>&1 | tee "$ARTIFACT_DIR/fpk-identity.txt"
+            sha256sum "$PKG"
+            printf 'max_glibc_symbol: GLIBC_%s\n' "$max_glibc"
+          } | tee "$ARTIFACT_DIR/fpk-identity.txt"
+          sha256sum "$PKG" | awk '{print $1"  agker-"ENVIRON["PKG_VERSION"]"-x86.fpk"}' \
+            > "$GITHUB_WORKSPACE/deliver/agker-$PKG_VERSION-x86.fpk.sha256"
+          if [ "$(printf '%s\n2.36\n' "$max_glibc" | sort -V | tail -1)" != "2.36" ]; then
+            printf 'binary requires glibc %s, newer than fnOS/Debian 12 (2.36)\n' "$max_glibc" >&2
+            exit 1
+          fi
+        timeout-minutes: 10
 
       - name: Upload unsigned FPK + evidence
         if: always()
@@ -346,7 +276,5 @@ jobs:
             deliver/agker-*-x86.fpk.sha256
             ci-artifacts/fpk-identity.txt
             ci-artifacts/fpk-build.log
-            ci-artifacts/package-audit.log
-            ci-artifacts/node-runtime.sha256
           if-no-files-found: warn
           retention-days: 14
