@@ -239,6 +239,12 @@ jobs:
           exit "$code"
         timeout-minutes: 60
 
+      - name: Hand build outputs back to the runner user
+        if: always()
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" deliver target ci-artifacts || true
+
       - name: Record FPK identity and enforce the fnOS glibc floor
         run: |
           set -euo pipefail

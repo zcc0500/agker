@@ -28,7 +28,12 @@ def unpack(path, target):
             if p in names:
                 raise ValueError('Duplicate archive entry: ' + member.name)
             names.add(p)
-        archive.extractall(target, members=members, filter='data')
+        try:
+            archive.extractall(target, members=members, filter='data')
+        except TypeError:
+            # Python < 3.12（Debian 12 自带 3.11）没有 filter 参数；上面的成员校验已排除
+            # 绝对路径、.. 与链接/设备文件，这里退回无 filter 的等价提取。
+            archive.extractall(target, members=members)
 
 
 def require(root, name, executable=False):

@@ -41,7 +41,6 @@ if [ "$actual" != "$FNPACK_SHA256" ]; then
 fi
 chmod +x "$BIN/fnpack"
 export PATH="$BIN:$PATH"
-"$BIN/fnpack" --version || true
 
 # 官方 Node 运行时：与同一来源的 SHASUMS256.txt 校验后才打包。
 BASE="https://nodejs.org/dist/v$NODE_RUNTIME_VERSION"
