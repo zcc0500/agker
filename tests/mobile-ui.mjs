@@ -116,6 +116,7 @@ try {
       await button.tap()
       assert.equal(await button.getAttribute('aria-current'), 'page')
       await page.locator(`#view-${tab}`).waitFor()
+      if (tab === 'settings') await page.locator('[data-settings-nav="appearance"]').tap()
       if (loaded[tab]) await page.locator(loaded[tab]).first().waitFor()
       await sameWidth(width, tab)
     }
@@ -184,6 +185,8 @@ try {
 
   await page.setViewportSize({width: 390, height: 844})
   await page.locator('#tab-settings').tap()
+  await page.locator('[data-settings-nav="appearance"]').tap()
+  await page.locator('#settings-appearance').scrollIntoViewIfNeeded()
   await page.locator('#setting-fontScale').selectOption('1.3')
   await page.waitForFunction(() => document.querySelector('#settings-feedback').textContent === '已保存到此设备')
   assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--font-scale').trim()), '1.3')

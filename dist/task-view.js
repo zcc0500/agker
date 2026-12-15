@@ -4,7 +4,7 @@ const GROUPS = [['pending','待规划'],['awaiting_approval','待批准'],['read
 const date = value => new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value).toLocaleString()
 const el = (tag, text, className) => { const node=document.createElement(tag); if(text!==undefined)node.textContent=text; if(className)node.className=className; return node }
 
-export function createTaskBoard(board, rpc, notify, openConversation, {onConversationsChanged=()=>{}, currentConversationId=()=>null} = {}) {
+export function createTaskBoard(board, rpc, notify, openConversation, {onConversationsChanged=()=>{}, currentConversationId=()=>null, beforeCreateConversation=async()=>true} = {}) {
   let tasks=[], selected=null, refreshId=0, opener=null, dirty=false, optionCache=null
   let session=0, editVersion=0, currentTask=null
   const pendingActions=new Set()
@@ -26,7 +26,7 @@ export function createTaskBoard(board, rpc, notify, openConversation, {onConvers
   const dialog=el('dialog',undefined,'task-detail')
   dialog.setAttribute('aria-labelledby','task-detail-title')
   dialog.innerHTML=`<header class="task-detail-head"><div><span id="task-detail-status" class="task-state"></span><h2 id="task-detail-title" tabindex="-1">任务详情</h2></div><button type="button" id="task-detail-close" aria-label="关闭任务详情" autofocus>关闭</button></header>
-  <div class="task-detail-body"><p id="task-feedback" role="status" tabindex="-1"></p><button id="task-detail-retry" type="button" hidden>重新读取任务</button><div id="task-detail-content" hidden><p class="task-scope-note">批准的是此任务的执行计划，不代表批准 Agent 后续的所有工具操作。</p><form id="task-edit"><label>任务标题<input id="task-edit-title" required maxlength="500"></label><label>要求与验收标准<textarea id="task-edit-description" rows="4" maxlength="20000" placeholder="说明需要交付什么，以及如何判断完成。"></textarea></label><div class="task-field-pair"><label>执行者<select id="task-edit-agent"></select></label><label>项目<select id="task-edit-project"><option value="">未绑定项目</option></select></label></div><fieldset id="task-dependencies"><legend>前置任务</legend></fieldset><div class="task-edit-actions"><span id="task-save-note">仅规划阶段可编辑；更改要求后需重新批准。</span><button type="submit" id="task-edit-save">保存要求</button></div></form>
+  <div class="task-detail-body"><p id="task-feedback" role="status" tabindex="-1"></p><button id="task-detail-retry" type="button" hidden>重新读取任务</button><div id="task-detail-content" hidden><p class="task-scope-note">任务计划批准不向 Agent 授予工具权限；工具审批入口关闭。Agent 请求 ACP permission 时当前回合会失败并尝试终止，但不保证不守协议的 Agent 在终止前未执行工具；sessionId/toolCallId 尚未绑定审批。</p><form id="task-edit"><label>任务标题<input id="task-edit-title" required maxlength="500"></label><label>要求与验收标准<textarea id="task-edit-description" rows="4" maxlength="20000" placeholder="说明需要交付什么，以及如何判断完成。"></textarea></label><div class="task-field-pair"><label>执行者<select id="task-edit-agent"></select></label><label>项目<select id="task-edit-project"><option value="">未绑定项目</option></select></label></div><fieldset id="task-dependencies"><legend>前置任务</legend></fieldset><div class="task-edit-actions"><span id="task-save-note">仅规划阶段可编辑；更改要求后需重新批准。</span><button type="submit" id="task-edit-save">保存要求</button></div></form>
   <section class="task-plan-section"><h3 id="task-plan-heading">执行计划</h3><textarea aria-labelledby="task-plan-heading" id="task-plan" rows="4" maxlength="20000" placeholder="列出准备采取的步骤、改动范围和验证方法。"></textarea><p id="task-plan-note" class="field-caption"></p></section>
   <section><h3 id="task-reason-heading">审批与验收意见</h3><textarea aria-labelledby="task-reason-heading" id="task-reason" rows="2" maxlength="4000" placeholder="拒绝或要求重做时必须说明原因。"></textarea><p id="task-reason-note" class="field-caption">拒绝计划、要求重做及取消任务均须填写原因；批准和验收意见可选。</p><div id="task-detail-actions" class="task-detail-actions"></div></section>
   <section class="task-conversations" aria-labelledby="task-conversations-heading"><h3 id="task-conversations-heading">任务会话</h3><p id="task-conversations-note" class="field-caption">讨论与每次执行分别保留，重做不会覆盖旧会话。</p><div id="task-conversation-actions"></div><ul id="task-conversations"></ul></section>
@@ -84,7 +84,10 @@ export function createTaskBoard(board, rpc, notify, openConversation, {onConvers
     const task=currentTask,expected=session
     pendingActions.add(task.id);lockControls();feedback('正在创建任务讨论…')
     try{
-      const conversation=await rpc('conversations.create',{taskId:task.id,title:`${task.title} · 讨论`,agent:task.agent||'claude'})
+      const agent=task.agent||'claude'
+      await beforeCreateConversation(agent)
+      if(selected!==task.id||session!==expected)return
+      const conversation=await rpc('conversations.create',{taskId:task.id,title:`${task.title} · 讨论`,agent})
       void onConversationsChanged()
       if(selected===task.id&&session===expected){dirty=false;enterConversation(conversation)}
     }catch(error){if(selected===task.id&&session===expected)feedback(error.message,true)}
@@ -139,9 +142,9 @@ export function createTaskBoard(board, rpc, notify, openConversation, {onConvers
     $('task-edit-description').value=task.description||''
     const editable=task.status==='pending'
     const agentSelect=$('task-edit-agent');agentSelect.replaceChildren()
-    const usable=agents.filter(a=>a.capabilities?.conversationAdapter)
-    for(const a of usable)agentSelect.add(new Option(a.id+(a.installed?'':'（未安装）'),a.id))
-    if(!usable.some(a=>a.id===(task.agent||'claude')))agentSelect.add(new Option(task.agent||'claude',task.agent||'claude'))
+    const usable=agents.filter(a=>a.installed&&a.capabilities?.conversationAdapter)
+    for(const a of usable)agentSelect.add(new Option(a.id,a.id))
+    if(!usable.some(a=>a.id===(task.agent||'claude'))){const unavailable=new Option(`${task.agent||'claude'}（未安装或不可用）`,task.agent||'claude');unavailable.disabled=true;agentSelect.add(unavailable)}
     agentSelect.value=task.agent||'claude'
     const projectSelect=$('task-edit-project');projectSelect.replaceChildren(new Option('未绑定项目',''))
     for(const project of projects)projectSelect.add(new Option(project.name,project.id))

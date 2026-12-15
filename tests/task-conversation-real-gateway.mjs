@@ -82,7 +82,10 @@ c.commit()`)
  const links=(await rpc('tasks.conversations',{taskId:task.id})).links
  check(links.length===3&&links.filter(l=>l.kind==='execution').map(l=>l.runId).includes(first.runId)&&links.some(l=>l.runId===second.runId),'task relation includes discussion and all execution attempts after rework')
  check((await rpc('tasks.conversations',{taskId:other.id})).links.length===0,'unrelated task receives no discussion or execution ownership')
+ const projectPath=path.join(home,'workspaces','fixture-project');await mkdir(projectPath,{recursive:true})
+ const project=await rpc('projects.add',{name:'SYNTHETIC_PROJECT',path:projectPath,confirm:true})
  const squad=await rpc('squads.create',{name:'SYNTHETIC_COLLAB_REFERENCE',agents:['claude']})
+ await rpc('squads.setProject',{squadId:squad.id,projectId:project.id})
  const collab=await rpc('squads.run',{squadId:squad.id,prompt:'Synthetic collaboration only, never task ownership.',requestId:'independent-collab-1',steps:[{agent:'claude',role:'REVIEW',instruction:'Return the harmless deterministic fixture response.'}]})
  const collabDone=await until(()=>rpc('squads.getRun',{runId:collab.run.id}),r=>r.status==='review','collaboration review')
  const collabCid=collabDone.steps[0].conversationId

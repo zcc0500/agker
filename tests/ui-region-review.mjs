@@ -56,6 +56,7 @@ try{
   const shot=async name=>{await page.screenshot({path:path.join(artifactDir,name+'.png')});return name+'.png'}
   const settings=async patch=>{
     await page.locator('#tab-settings').click()
+    await page.locator('[data-settings-nav="appearance"]').click()
     for(const [field,value]of Object.entries(patch)){
       await page.locator('#setting-'+field).selectOption(String(value))
       await page.waitForFunction(()=>document.querySelector('#settings-feedback')?.textContent==='已保存到此设备')

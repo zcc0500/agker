@@ -377,6 +377,10 @@ fn delete_is_blocked_while_a_chat_is_running() {
 fn delete_preserves_collaboration_conversations_before_chat_start_and_after_completion() {
     let store = Store::open_memory().unwrap();
     let squad = store.create_squad("team", &["claude"]).unwrap();
+    let project = store.save_project("fixture", "/fixture/backend").unwrap();
+    store
+        .set_squad_project(&squad.id, &project.id, "/fixture/backend")
+        .unwrap();
     let run = store
         .collaboration_start(
             &squad.id,
@@ -386,6 +390,7 @@ fn delete_preserves_collaboration_conversations_before_chat_start_and_after_comp
                 agent: "claude".into(),
                 role: "worker".into(),
                 instruction: String::new(),
+                skill_refs: Vec::new(),
             }],
         )
         .unwrap()

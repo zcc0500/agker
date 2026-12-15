@@ -79,6 +79,7 @@ try {
   await page.locator('#tab-tasks').click();
   await page.locator('#board .col').first().waitFor();
   await page.locator('#task-title').fill(title);
+  await page.locator('#task-create-agent').selectOption('claude');
   await page.locator('#new-task').getByRole('button', { name: '创建任务' }).click();
   await page.locator('#board').getByRole('button', { name: title, exact: true }).click();
   assert.equal(await page.locator('.task-detail').getAttribute('aria-busy'), 'true');
@@ -86,7 +87,7 @@ try {
   assert.equal(await page.locator('#task-detail-actions button').count(), 0);
   await status('pending');
   assert.ok(delayedOptions >= 2, 'slow projects/agents responses were exercised');
-  assert.equal(await page.locator('#task-edit-agent').inputValue(), 'claude');
+  assert.equal(await page.locator('#task-edit-agent').inputValue(), 'claude', 'selected task Agent must persist and round-trip');
   await page.locator('#task-edit-description').fill('Only the configured deterministic fixture. Produce a checkable local result.');
   await page.locator('#task-edit-save').click();
   await page.waitForFunction(() => document.querySelector('#task-feedback')?.textContent === '操作已保存');

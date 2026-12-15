@@ -44,6 +44,8 @@ FINAL
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let app = App {
             port: 0,
+            home: root.clone(),
+            workspace_roots: Vec::new(),
             token: Arc::new("fixture-token".into()),
             public_dir: Arc::new(String::new()),
             store: Arc::new(Mutex::new(
@@ -380,6 +382,38 @@ async fn conversation_sessions_resume_exact_ids_and_do_not_cross_scopes() {
             .count(),
         2
     );
+}
+
+#[test]
+fn collaboration_cwd_variant_keeps_squad_id_separate_from_project_path() {
+    let turn = super::SquadTurn::CollaborationCwd {
+        squad_id: "squad-real-id".into(),
+        cwd: "/authorized/project".into(),
+    };
+    match turn {
+        super::SquadTurn::CollaborationCwd { squad_id, cwd } => {
+            assert_eq!(squad_id, "squad-real-id");
+            assert_eq!(cwd, "/authorized/project");
+            assert_ne!(squad_id, cwd);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn task_create_validation_and_draft_plan_are_explicit_fail_closed() {
+    let f = Fixture::new(false);
+    let invalid_agent = call(
+        &f.app,
+        "tasks.create",
+        json!({"title":"x","agent":"not-real"}),
+    )
+    .unwrap_err();
+    assert_eq!(invalid_agent.0, -32602);
+    assert!(invalid_agent.1.contains("unknown agent"));
+    let disabled = call(&f.app, "tasks.draftPlan", json!({"id":"x"})).unwrap_err();
+    assert_eq!(disabled.0, -32601);
+    assert!(disabled.1.contains("disabled"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

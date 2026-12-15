@@ -1,0 +1,352 @@
+﻿# Agker v2 Linux 门禁 + 未签名 FPK 构建（GitHub 托管 ubuntu-24.04）。
+# 只读权限：不发布 Release、不签名、不使用 secrets、不向 NAS 安装。
+# 本文件存在不代表门禁通过；一切以 GitHub 上真实运行结果为准。
+name: agker-v2-fpk
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - antumi/60d4e1f1-agker-v2-antumi-t3-code-orca
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agker-v2-fpk-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  AGKER_RUST_TOOLCHAIN: '1.100.1'
+  AGKER_NODE_VERSION: '22'
+  PLAYWRIGHT_VERSION: '1.65.2'
+  # 固定版本 + 官方 SHA256（本地实测下载 4,960,440 字节后计算）。
+  FNPACK_VERSION: '1.3.3'
+  FNPACK_SHA256: '1464d6aa9b995ebecb263c5ec60f0f4a7cbf45e0ce887836755fd65abd647d1e'
+  # 打包进 FPK 的官方 Node 运行时版本；SHASUMS256.txt 同源校验。
+  NODE_RUNTIME_VERSION: '22.24.0'
+  PKG_VERSION: '0.1.11-2'
+  ARTIFACT_DIR: ${{ github.workspace }}/ci-artifacts
+
+jobs:
+  gates:
+    name: Linux gates (verify.sh + browser + cancel/process-group)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout source (read-only, no persisted credentials)
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Prepare artifact directory
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/tmp"
+
+      - name: Install C build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config patchelf xz-utils
+        timeout-minutes: 15
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf \
+              https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init \
+              -o "$RUNNER_TEMP/rustup-init"
+            chmod +x "$RUNNER_TEMP/rustup-init"
+            "$RUNNER_TEMP/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$AGKER_RUST_TOOLCHAIN" --profile minimal \
+            --component clippy --component rustfmt
+          rustup default "$AGKER_RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+        timeout-minutes: 20
+
+      - name: Set up Node ${{ env.AGKER_NODE_VERSION }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.AGKER_NODE_VERSION }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Record tool versions
+        run: |
+          set -euo pipefail
+          {
+            printf 'commit: %s\n' "$GITHUB_SHA"
+            printf 'runner: %s %s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            rustc --version
+            cargo --version
+            cargo fmt --version
+            cargo clippy --version
+            node --version
+            npm --version
+            python3 --version
+            patchelf --version
+            gcc --version | sed -n '1p'
+            ldd --version | sed -n '1p'
+          } | tee "$ARTIFACT_DIR/toolchain.txt"
+        timeout-minutes: 5
+
+      - name: Install Playwright and Chromium in an external tools directory
+        id: playwright_install
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="$RUNNER_TEMP/agker-tools"
+          mkdir -p "$TOOLS_DIR"
+          npm install --prefix "$TOOLS_DIR" --no-audit --no-fund "playwright@$PLAYWRIGHT_VERSION"
+          "$TOOLS_DIR/node_modules/.bin/playwright" install --with-deps chromium
+          echo "AGKER_TOOLS_DIR=$TOOLS_DIR" >> "$GITHUB_ENV"
+        timeout-minutes: 30
+
+      - name: Build gateway from this source
+        id: build_gateway
+        run: |
+          set -euo pipefail
+          cargo build --locked -p agker-web
+        timeout-minutes: 45
+
+      - name: Run scripts/verify.sh (fmt, strict clippy, workspace tests, JS, units)
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR"
+          set +e
+          bash scripts/verify.sh 2>&1 | tee "$ARTIFACT_DIR/verify.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf 'verify.sh exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/verify.log"
+          echo "VERIFY_EXIT=$code" >> "$GITHUB_ENV"
+        timeout-minutes: 60
+
+      - name: Run Unix-only cancellation and process-group tests
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR"
+          set +e
+          {
+            cargo test --locked -p agker-web cancellation_tests -- --nocapture
+            cargo test --locked -p agker-agents -- --nocapture
+          } 2>&1 | tee "$ARTIFACT_DIR/cancel-tests.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf 'cancel tests exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/cancel-tests.log"
+        timeout-minutes: 30
+
+      - name: Run scripts/test-browser.sh
+        if: ${{ !cancelled() && steps.build_gateway.outcome == 'success' && steps.playwright_install.outcome == 'success' }}
+        env:
+          TMPDIR: ${{ github.workspace }}/ci-artifacts/tmp
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/tmp"
+          set +e
+          AGKER_PLAYWRIGHT_MODULE="$AGKER_TOOLS_DIR/node_modules/playwright" \
+          AGKER_BIN="$GITHUB_WORKSPACE/target/debug/agker" \
+          AGKER_TEST_PUBLIC="$GITHUB_WORKSPACE/dist" \
+            bash scripts/test-browser.sh 2>&1 | tee "$ARTIFACT_DIR/browser-gates.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf 'test-browser.sh exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/browser-gates.log"
+        timeout-minutes: 60
+
+      - name: Run chat.stop UI regression
+        if: ${{ !cancelled() && steps.build_gateway.outcome == 'success' && steps.playwright_install.outcome == 'success' }}
+        env:
+          TMPDIR: ${{ github.workspace }}/ci-artifacts/tmp
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/tmp"
+          set +e
+          AGKER_PLAYWRIGHT_MODULE="$AGKER_TOOLS_DIR/node_modules/playwright" \
+          AGKER_BIN="$GITHUB_WORKSPACE/target/debug/agker" \
+          AGKER_TEST_PUBLIC="$GITHUB_WORKSPACE/dist" \
+          AGKER_TEST_FIXTURE_CLI=1 \
+            node tests/chat-stop-ui.mjs 2>&1 | tee "$ARTIFACT_DIR/chat-stop-ui.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf 'chat-stop-ui exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/chat-stop-ui.log"
+        timeout-minutes: 30
+
+      - name: Upload gate logs and browser artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agker-v2-gates-${{ github.run_id }}
+          path: |
+            ci-artifacts/toolchain.txt
+            ci-artifacts/verify.log
+            ci-artifacts/cancel-tests.log
+            ci-artifacts/browser-gates.log
+            ci-artifacts/chat-stop-ui.log
+            ci-artifacts/tmp/agker-browser-gates-*/*.png
+            ci-artifacts/tmp/agker-browser-gates-*/report.json
+            ci-artifacts/tmp/agker-browser-gates-*/computed-regions.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  fpk:
+    name: Build unsigned FPK (fnpack ${{ env.FNPACK_VERSION }}, Node ${{ env.NODE_RUNTIME_VERSION }})
+    needs: gates
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source (read-only, no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Prepare artifact directory
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/tmp"
+
+      - name: Install package build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config patchelf xz-utils file binutils
+        timeout-minutes: 15
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf \
+              https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init \
+              -o "$RUNNER_TEMP/rustup-init"
+            chmod +x "$RUNNER_TEMP/rustup-init"
+            "$RUNNER_TEMP/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$AGKER_RUST_TOOLCHAIN" --profile minimal
+          rustup default "$AGKER_RUST_TOOLCHAIN"
+          rustc --version
+        timeout-minutes: 20
+
+      - name: Set up Node ${{ env.AGKER_NODE_VERSION }} (lifecycle test only)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.AGKER_NODE_VERSION }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned fnpack (official binary, SHA256 verified)
+        run: |
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/bin"
+          mkdir -p "$BIN"
+          URL="https://static2.fnnas.com/fnpack/fnpack-$FNPACK_VERSION-linux-amd64"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$URL" -o "$BIN/fnpack"
+          actual="$(sha256sum "$BIN/fnpack" | awk '{print $1}')"
+          if [ "$actual" != "$FNPACK_SHA256" ]; then
+            printf 'fnpack SHA256 mismatch: got %s expected %s\n' "$actual" "$FNPACK_SHA256" >&2
+            exit 1
+          fi
+          chmod +x "$BIN/fnpack"
+          echo "$BIN" >> "$GITHUB_PATH"
+          "$BIN/fnpack" --version || "$BIN/fnpack" -v || true
+        timeout-minutes: 10
+
+      - name: Install official Node runtime for packaging (SHASUMS256 verified)
+        run: |
+          set -euo pipefail
+          RUNTIME="$RUNNER_TEMP/node-runtime"
+          BASE="https://nodejs.org/dist/v$NODE_RUNTIME_VERSION"
+          TARBALL="node-v$NODE_RUNTIME_VERSION-linux-x64.tar.xz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$BASE/SHASUMS256.txt" -o "$RUNNER_TEMP/SHASUMS256.txt"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$BASE/$TARBALL" -o "$RUNNER_TEMP/$TARBALL"
+          ( cd "$RUNNER_TEMP" && grep " $TARBALL\$" SHASUMS256.txt > node.sha256 && sha256sum -c node.sha256 )
+          mkdir -p "$RUNTIME"
+          tar -xJf "$RUNNER_TEMP/$TARBALL" -C "$RUNTIME" --strip-components=1
+          test -x "$RUNTIME/bin/node"
+          test -f "$RUNTIME/lib/node_modules/npm/bin/npm-cli.js"
+          "$RUNTIME/bin/node" --version
+          echo "AGKER_NODE_SOURCE=$RUNTIME" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/$TARBALL" | tee "$ARTIFACT_DIR/node-runtime.sha256"
+        timeout-minutes: 15
+
+      - name: Build unsigned FPK with fpk/build.sh
+        run: |
+          set -euo pipefail
+          export AGKER_NOSIGN=1
+          export AGKER_NODE_SOURCE="$RUNNER_TEMP/node-runtime"
+          export AGKER_DELIVER_DIR="$GITHUB_WORKSPACE/deliver"
+          mkdir -p "$AGKER_DELIVER_DIR"
+          set +e
+          bash fpk/build.sh "$PKG_VERSION" 2>&1 | tee "$ARTIFACT_DIR/fpk-build.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf 'fpk/build.sh exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/fpk-build.log"
+          if [ "$code" -ne 0 ]; then
+            echo "FPK_BUILD_FAILED=1" >> "$GITHUB_ENV"
+          fi
+        timeout-minutes: 40
+
+      - name: Audit package and run isolated lifecycle
+        run: |
+          set -euo pipefail
+          PKG="$GITHUB_WORKSPACE/deliver/agker-$PKG_VERSION-x86.fpk"
+          {
+            if [ ! -f "$PKG" ]; then
+              printf 'missing package: %s\n' "$PKG"
+              exit 1
+            fi
+            bash scripts/package-check.sh "$PKG"
+            python3 -I scripts/test-package-lifecycle.py "$PKG"
+          } 2>&1 | tee "$ARTIFACT_DIR/package-audit.log"
+        timeout-minutes: 20
+
+      - name: Record FPK identity (size, SHA256, build commit, glibc floor)
+        run: |
+          set -euo pipefail
+          PKG="$GITHUB_WORKSPACE/deliver/agker-$PKG_VERSION-x86.fpk"
+          {
+            printf 'commit: %s\n' "$GITHUB_SHA"
+            printf 'workflow_run: %s\n' "$GITHUB_RUN_ID"
+            printf 'version: %s\n' "$PKG_VERSION"
+            printf 'signing: unsigned (AGKER_NOSIGN=1)\n'
+            printf 'fnpack: %s sha256=%s\n' "$FNPACK_VERSION" "$FNPACK_SHA256"
+            printf 'node_runtime: %s\n' "$NODE_RUNTIME_VERSION"
+            stat -c 'size_bytes: %s' "$PKG"
+            sha256sum "$PKG" | tee "$GITHUB_WORKSPACE/deliver/agker-$PKG_VERSION-x86.fpk.sha256"
+            printf 'max_glibc_symbol: %s\n' "$(objdump -T "$GITHUB_WORKSPACE/target/release/agker" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+          } 2>&1 | tee "$ARTIFACT_DIR/fpk-identity.txt"
+
+      - name: Upload unsigned FPK + evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agker-v2-fpk-${{ github.run_id }}
+          path: |
+            deliver/agker-*-x86.fpk
+            deliver/agker-*-x86.fpk.sha256
+            ci-artifacts/fpk-identity.txt
+            ci-artifacts/fpk-build.log
+            ci-artifacts/package-audit.log
+            ci-artifacts/node-runtime.sha256
+          if-no-files-found: warn
+          retention-days: 14

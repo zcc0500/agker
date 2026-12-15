@@ -98,6 +98,59 @@ async fn verified_acp_prompt_model_session_and_scope_roundtrip() {
 }
 
 #[tokio::test]
+async fn permission_request_is_cancelled_and_fails_the_turn_without_claiming_execution_prevention()
+{
+    let script = SERVER.replace(
+        "  sid=params['sessionId']\n",
+        "  sid=params['sessionId']\n  if os.environ.get('FIXTURE_PERMISSION'):\n   print(json.dumps({'jsonrpc':'2.0','id':'permission-1','method':'session/request_permission','params':{'sessionId':sid,'toolCallId':'tool-1'}}),flush=True)\n   response=json.loads(sys.stdin.readline())\n   assert response=={'jsonrpc':'2.0','id':'permission-1','result':{'outcome':{'outcome':'cancelled'}}}\n   pathlib.Path(os.environ['FIXTURE_PERMISSION_RESULT']).write_text(json.dumps(response))\n   time.sleep(60)\n",
+
+    );
+    let dir = temp_dir();
+    let response_path = dir.join("permission-response.json");
+    let mut spec = TurnSpec::new("unused", "--not-an-option\nsecond line");
+    spec.agent = "opencode".into();
+    spec.cwd = Some(dir.clone());
+    spec.config_dir = Some(dir.join("private-opencode"));
+    spec.env = vec![
+        ("FIXTURE_CWD".into(), dir.to_string_lossy().into_owned()),
+        ("FIXTURE_SCOPE".into(), "permission".into()),
+        ("FIXTURE_PERMISSION".into(), "1".into()),
+        (
+            "FIXTURE_PERMISSION_RESULT".into(),
+            response_path.to_string_lossy().into_owned(),
+        ),
+    ];
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let out = events.clone();
+    let outcome = run_turn_with_script(&script, spec, move |event| out.lock().unwrap().push(event))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_ne!(
+        outcome.code, 0,
+        "the ACP permission failure stops the current turn"
+    );
+    let response: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&response_path).unwrap()).unwrap();
+    assert_eq!(
+        response,
+        serde_json::json!({"jsonrpc":"2.0","id":"permission-1","result":{"outcome":{"outcome":"cancelled"}}})
+    );
+    assert!(events.lock().unwrap().iter().any(|event| matches!(event, TurnEvent::Result { text, is_error: true } if text.contains("cancelled") && text.contains("termination was attempted"))));
+    assert!(!events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        TurnEvent::Result {
+            is_error: false,
+            ..
+        }
+    )));
+    // This fixture verifies only the fail-closed protocol reply and failed turn;
+    // it cannot establish that a real or non-compliant Agent did not execute a tool.
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn kimi_end_turn_does_not_hide_native_rate_limit_failure() {
     let dir = temp_dir();
     let mut spec = TurnSpec::new("unused", "--not-an-option\nsecond line");

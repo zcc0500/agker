@@ -3,6 +3,11 @@
 
 pub const SETTINGS_GET: &str = "settings.get";
 pub const SETTINGS_SET: &str = "settings.set";
+pub const CHAT_SEND: &str = "chat.send";
+pub const CHAT_STOP: &str = "chat.stop";
+pub const SKILLS_LIST: &str = "skills.list";
+pub const SKILLS_SAVE: &str = "skills.save";
+pub const SKILLS_DELETE: &str = "skills.delete";
 
 pub const CONVERSATIONS_RENAME: &str = "conversations.rename";
 pub const CONVERSATIONS_ARCHIVE: &str = "conversations.archive";

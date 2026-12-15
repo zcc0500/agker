@@ -76,7 +76,7 @@ impl Transport {
                     if method == "session/request_permission" {
                         self.send(json!({"jsonrpc":"2.0","id":request_id,"result":{"outcome":{"outcome":"cancelled"}}})).await?;
                         return Err(invalid(
-                            "ACP permission request requires an approval UI; no permission was granted",
+                            "ACP permission request cancelled: no tool authorization was granted; this turn failed and termination was attempted. sessionId/toolCallId are not bound to an approval decision; a non-compliant Agent may execute before termination completes",
                         ));
                     }
                     self.send(json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"Client method not supported"}})).await?;

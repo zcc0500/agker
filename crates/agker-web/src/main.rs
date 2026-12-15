@@ -28,6 +28,9 @@ struct ProxyHandle {
 #[derive(Clone)]
 struct App {
     port: u16,
+    /// Data directory and allowed extra roots are captured when the gateway starts.
+    home: PathBuf,
+    workspace_roots: Vec<PathBuf>,
     token: Arc<String>,
     public_dir: Arc<String>,
     store: Arc<Mutex<Store>>,
@@ -76,6 +79,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let app = App {
         port,
+        home: PathBuf::from(&data_dir),
+        workspace_roots: std::env::var_os("AGKER_WORKSPACE_ROOTS")
+            .map(|paths| std::env::split_paths(&paths).collect())
+            .unwrap_or_default(),
         token: Arc::new(token),
         public_dir: Arc::new(public_dir),
         store: Arc::new(Mutex::new(store)),
@@ -875,6 +882,41 @@ fn backend_error(error: agker_store::backend::BackendError) -> (i32, String) {
 
 /// Settings and conversation management share one token-gated, store-only path.
 /// Every write runs in a store transaction; errors never include SQL or paths.
+// Both conversation creation paths use the same capability and installation gate.
+// Unit tests inject installation state through the existing explicit CLI fixture.
+fn conversation_agent<'a>(app: &App, params: &'a Value) -> Result<&'a str, (i32, String)> {
+    let agent = params
+        .get("agent")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (-32602, "agent required".into()))?;
+    validate_conversation_agent(agent, || conversation_agent_installed(app, agent))?;
+    Ok(agent)
+}
+
+fn conversation_agent_installed(_app: &App, agent: &str) -> bool {
+    #[cfg(test)]
+    if let Some(executable) = _app.turn_fixture.as_ref() {
+        return executable.is_file();
+    }
+    locate(agent, Some(&private_bin())).is_some()
+}
+
+fn validate_conversation_agent(
+    agent: &str,
+    installed: impl FnOnce() -> bool,
+) -> Result<(), (i32, String)> {
+    if !AGENTS.contains(&agent) {
+        return Err((-32602, format!("unknown agent: {agent}")));
+    }
+    if !agker_agents::capabilities(agent).conversation_adapter {
+        return Err((-32005, "agent does not support conversations".into()));
+    }
+    if !installed() {
+        return Err((-32002, format!("agent not installed: {agent}")));
+    }
+    Ok(())
+}
+
 fn dispatch_backend(app: &App, method: &str, params: &Value) -> (Value, Option<(i32, String)>) {
     let store = match app.store.lock() {
         Ok(store) => store,
@@ -1150,8 +1192,41 @@ async fn dispatch(app: &App, method: &str, params: &Value) -> (Value, Option<(i3
     }
     if matches!(
         method,
+        methods::SKILLS_LIST | methods::SKILLS_SAVE | methods::SKILLS_DELETE
+    ) {
+        if params.get("token").and_then(Value::as_str) != Some(app.token.as_str()) {
+            return (Value::Null, Some((-32010, "session token required".into())));
+        }
+        let store = match app.store.lock() {
+            Ok(store) => store,
+            Err(_) => return (Value::Null, Some((-32603, "store poisoned".into()))),
+        };
+        let result = match method {
+            methods::SKILLS_LIST => store.list_skills().map(|skills| json!({"skills":skills,"mcp":{"configured":false,"runtime":false,"status":"not connected"}})),
+            methods::SKILLS_SAVE => { let parsed = serde_json::from_value::<agker_store::SkillConfig>(params.get("skill").cloned().unwrap_or(Value::Null)); match parsed { Ok(skill) => store.save_skill(skill, AGENTS).map(|saved| json!({"skill":saved})), Err(_) => return (Value::Null,Some((-32602,"skill with id, name, description and agents required".into()))) } },
+            methods::SKILLS_DELETE => match params.get("id").and_then(Value::as_str) { Some(id)=>store.delete_skill(id).map(|_|json!({"ok":true})),None=>return (Value::Null,Some((-32602,"id required".into()))) },
+            _ => unreachable!(),
+        };
+        return match result {
+            Ok(value) => (value, None),
+            Err(agker_store::SkillError::Invalid(message)) => {
+                (Value::Null, Some((-32602, message)))
+            }
+            Err(agker_store::SkillError::NotFound) => {
+                (Value::Null, Some((-32001, "skill not found".into())))
+            }
+            Err(agker_store::SkillError::Database(_)) => {
+                (Value::Null, Some((-32000, "skill storage failed".into())))
+            }
+        };
+    }
+    if matches!(
+        method,
         methods::SETTINGS_GET
             | methods::SETTINGS_SET
+            | methods::SKILLS_LIST
+            | methods::SKILLS_SAVE
+            | methods::SKILLS_DELETE
             | methods::CONVERSATIONS_RENAME
             | methods::CONVERSATIONS_ARCHIVE
             | methods::CONVERSATIONS_DELETE
@@ -1219,12 +1294,15 @@ async fn dispatch(app: &App, method: &str, params: &Value) -> (Value, Option<(i3
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or("任务讨论");
-        let agent = params.get("agent").and_then(Value::as_str);
+        let agent = match conversation_agent(app, params) {
+            Ok(agent) => agent,
+            Err(error) => return (Value::Null, Some(error)),
+        };
         let store = match app.store.lock() {
             Ok(store) => store,
             Err(_) => return (Value::Null, Some((-32603, "store poisoned".into()))),
         };
-        return match store.create_task_conversation(task_id, title, agent) {
+        return match store.create_task_conversation(task_id, title, Some(agent)) {
             Ok(conversation) => (json!(conversation), None),
             Err(error) => (Value::Null, Some(conversation_runtime::task_error(error))),
         };
@@ -1350,8 +1428,11 @@ async fn dispatch(app: &App, method: &str, params: &Value) -> (Value, Option<(i3
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or("新会话");
-            let agent = params.get("agent").and_then(Value::as_str);
-            match store.create_conversation(title, agent) {
+            let agent = match conversation_agent(app, params) {
+                Ok(agent) => agent,
+                Err(error) => return (Value::Null, Some(error)),
+            };
+            match store.create_conversation(title, Some(agent)) {
                 Ok(c) => (serde_json::to_value(c).unwrap_or(Value::Null), None),
                 Err(e) => (Value::Null, Some((-32000, e.to_string()))),
             }
@@ -1365,17 +1446,6 @@ async fn dispatch(app: &App, method: &str, params: &Value) -> (Value, Option<(i3
             let text = params.get("text").and_then(Value::as_str).unwrap_or("");
             match store.append_message(cid, role, text) {
                 Ok(m) => (serde_json::to_value(m).unwrap_or(Value::Null), None),
-                Err(e) => (Value::Null, Some((-32000, e.to_string()))),
-            }
-        }
-        "tasks.create" => {
-            let title = params
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("新任务");
-            let agent = params.get("agent").and_then(Value::as_str);
-            match store.create_task(title, agent) {
-                Ok(t) => (serde_json::to_value(t).unwrap_or(Value::Null), None),
                 Err(e) => (Value::Null, Some((-32000, e.to_string()))),
             }
         }
@@ -1477,6 +1547,8 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let app = super::App {
             port: 0,
+            home: std::env::temp_dir(),
+            workspace_roots: Vec::new(),
             token: Arc::new("required-token".into()),
             public_dir: Arc::new(String::new()),
             store: Arc::new(Mutex::new(agker_store::Store::open_memory().unwrap())),
@@ -1499,10 +1571,132 @@ mod tests {
         }
     }
 
+    // Runs on every platform: pause/cancel transitions and their guards do not need a CLI.
+    #[test]
+    fn collaboration_pause_and_cancel_rpc_are_guarded_and_idempotent() {
+        use serde_json::json;
+        let store = agker_store::Store::open_memory().unwrap();
+        let project = store
+            .save_project("fixture", "/fixture/rpc-project")
+            .unwrap();
+        let squad = store.create_squad("team", &["claude"]).unwrap();
+        store
+            .set_squad_project(&squad.id, &project.id, "/fixture/rpc-project")
+            .unwrap();
+        let run = store
+            .collaboration_start(
+                &squad.id,
+                "goal",
+                "rpc-pause",
+                &[agker_store::CollaborationStepInput {
+                    agent: "claude".into(),
+                    role: "worker".into(),
+                    instruction: "inspect".into(),
+                    skill_refs: Vec::new(),
+                }],
+            )
+            .unwrap()
+            .run;
+        let app = routing_test_app(store);
+        let call = |method: &str, params: serde_json::Value| {
+            super::collaboration_runtime::dispatch(&app, method, &params)
+        };
+
+        let error = call("squads.pause", json!({"runId":run.id,"token":"wrong"})).unwrap_err();
+        assert_eq!(error.0, -32010);
+
+        let paused = call(
+            "squads.pause",
+            json!({"runId":run.id,"token":"test-token","reason":"维护窗口"}),
+        )
+        .unwrap();
+        assert_eq!(paused["status"], "paused");
+        assert_eq!(
+            paused["events"].as_array().unwrap().last().unwrap()["note"],
+            "维护窗口"
+        );
+        let repeated = call("squads.pause", json!({"runId":run.id,"token":"test-token"})).unwrap();
+        assert_eq!(repeated, paused, "repeat pause changes nothing");
+
+        let cancelled = call(
+            "squads.cancel",
+            json!({"runId":run.id,"token":"test-token","reason":"需求取消"}),
+        )
+        .unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled["cancelReason"], "需求取消");
+        let repeated = call(
+            "squads.cancel",
+            json!({"runId":run.id,"token":"test-token"}),
+        )
+        .unwrap();
+        assert_eq!(repeated, cancelled, "repeat cancel keeps the first reason");
+
+        for method in ["squads.resume", "squads.pause"] {
+            let error = call(method, json!({"runId":run.id,"token":"test-token"})).unwrap_err();
+            assert_eq!(error.0, -32009, "{method} must be refused after cancel");
+        }
+        let error = call(
+            "squads.pause",
+            json!({"runId":"missing","token":"test-token"}),
+        )
+        .unwrap_err();
+        assert_eq!(error.0, -32001);
+    }
+
+    #[tokio::test]
+    async fn skill_config_rpc_is_token_gated_and_mcp_stays_unavailable() {
+        let app = routing_test_app(agker_store::Store::open_memory().unwrap());
+        let bad = super::dispatch(
+            &app,
+            methods::SKILLS_LIST,
+            &serde_json::json!({"token":"wrong"}),
+        )
+        .await;
+        assert_eq!(bad.1.unwrap().0, -32010);
+        let skill = serde_json::json!({"id":"rpc-skill","name":"Review","description":"notes","agents":["claude"]});
+        let saved = super::dispatch(
+            &app,
+            methods::SKILLS_SAVE,
+            &serde_json::json!({"token":"test-token","skill":skill}),
+        )
+        .await;
+        assert!(saved.1.is_none(), "{:?}", saved.1);
+        let listed = super::dispatch(
+            &app,
+            methods::SKILLS_LIST,
+            &serde_json::json!({"token":"test-token"}),
+        )
+        .await;
+        assert_eq!(listed.0["skills"][0]["name"], "Review");
+        assert_eq!(listed.0["mcp"]["runtime"], false);
+        let removed = super::dispatch(
+            &app,
+            methods::SKILLS_DELETE,
+            &serde_json::json!({"token":"test-token","id":"rpc-skill"}),
+        )
+        .await;
+        assert!(removed.1.is_none());
+        assert!(
+            super::dispatch(
+                &app,
+                methods::SKILLS_LIST,
+                &serde_json::json!({"token":"test-token"})
+            )
+            .await
+            .0["skills"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     fn routing_test_app(store: agker_store::Store) -> super::App {
         use std::sync::{Arc, Mutex};
         super::App {
             port: 0,
+            home: std::env::temp_dir(),
+            workspace_roots: Vec::new(),
             token: Arc::new("test-token".into()),
             public_dir: Arc::new(String::new()),
             store: Arc::new(Mutex::new(store)),
@@ -1564,6 +1758,8 @@ mod tests {
     async fn conversation_project_binding_requires_token_and_roundtrips() {
         let app = super::App {
             port: 0,
+            home: std::env::temp_dir(),
+            workspace_roots: Vec::new(),
             token: std::sync::Arc::new("bind-token".into()),
             public_dir: std::sync::Arc::new(String::new()),
             store: std::sync::Arc::new(std::sync::Mutex::new(
@@ -1627,6 +1823,8 @@ mod tests {
     async fn backend_rpc_requires_token_and_roundtrips_settings_and_conversations() {
         let app = super::App {
             port: 0,
+            home: std::env::temp_dir(),
+            workspace_roots: Vec::new(),
             token: std::sync::Arc::new("backend-token".into()),
             public_dir: std::sync::Arc::new(String::new()),
             store: std::sync::Arc::new(std::sync::Mutex::new(
@@ -1638,7 +1836,7 @@ mod tests {
             ),
             commands: agker_agentd::commands::CommandManager::default(),
             #[cfg(test)]
-            turn_fixture: None,
+            turn_fixture: Some(std::sync::Arc::new(std::env::current_exe().unwrap())),
         };
         for method in [
             methods::SETTINGS_GET,
@@ -1673,6 +1871,68 @@ mod tests {
             .unwrap()
             .create_task("Discussion fixture", Some("claude"))
             .unwrap();
+        // Both API paths reject invalid capabilities and missing installation
+        // before writing anything. The installation fixture never invokes a CLI.
+        for task_id in [None, Some(task.id.as_str())] {
+            for (agent, installed, expected) in [
+                ("unknown-agent", true, Some(-32602)),
+                ("pi", true, Some(-32005)),
+                ("claude", false, Some(-32002)),
+                ("claude", true, None),
+            ] {
+                let mut isolated = app.clone();
+                isolated.store = std::sync::Arc::new(std::sync::Mutex::new(
+                    agker_store::Store::open_memory().unwrap(),
+                ));
+                let isolated_task = isolated
+                    .store
+                    .lock()
+                    .unwrap()
+                    .create_task("gate", Some("claude"))
+                    .unwrap();
+                isolated.turn_fixture = Some(std::sync::Arc::new(if installed {
+                    std::env::current_exe().unwrap()
+                } else {
+                    std::path::PathBuf::from("nonexistent-conversation-gate-fixture")
+                }));
+                let mut params = serde_json::json!({"agent":agent,"token":"backend-token"});
+                if task_id.is_some() {
+                    params["taskId"] = serde_json::json!(isolated_task.id);
+                }
+                let before = isolated
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_conversations()
+                    .unwrap()
+                    .len();
+                let (value, error) =
+                    super::dispatch(&isolated, "conversations.create", &params).await;
+                assert_eq!(
+                    error.as_ref().map(|error| error.0),
+                    expected,
+                    "{agent} {task_id:?}: {error:?}"
+                );
+                if expected.is_some() {
+                    assert_eq!(
+                        isolated
+                            .store
+                            .lock()
+                            .unwrap()
+                            .list_conversations()
+                            .unwrap()
+                            .len(),
+                        before
+                    );
+                } else {
+                    assert_eq!(value["agent"], "claude");
+                    assert!(
+                        value["projectId"].is_null(),
+                        "ordinary chat needs no project"
+                    );
+                }
+            }
+        }
         let token = serde_json::json!("backend-token");
         let (discussion, error) = super::dispatch(
             &app,

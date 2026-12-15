@@ -88,7 +88,7 @@ impl std::fmt::Display for ProjectReferenceError {
         match self {
             Self::ConversationNotFound => f.write_str("conversation not found"),
             Self::ProjectNotFound => f.write_str("project not found"),
-            Self::ProjectInUse => f.write_str("project is referenced by one or more conversations; clear those project selections first"),
+            Self::ProjectInUse => f.write_str("project is referenced by one or more conversations or squads; clear those project selections first"),
             Self::Database(error) => write!(f, "{error}"),
         }
     }
@@ -118,7 +118,14 @@ impl Store {
                 |row| row.get(0),
             )
             .map_err(ProjectReferenceError::Database)?;
-        if referenced {
+        let referenced_by_squad: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM squads WHERE project_id=?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(ProjectReferenceError::Database)?;
+        if referenced || referenced_by_squad {
             return Err(ProjectReferenceError::ProjectInUse);
         }
         let changed = tx
@@ -145,6 +152,22 @@ mod tests {
             .join(format!("agker-config-{}-{stamp}.db", std::process::id()))
             .to_string_lossy()
             .into_owned()
+    }
+
+    #[test]
+    fn squad_project_reference_prevents_forget_with_readable_error() {
+        let store = Store::open_memory().unwrap();
+        let project = store
+            .save_project("workspace", "/authorized/workspace")
+            .unwrap();
+        let squad = store.create_squad("team", &["claude"]).unwrap();
+        store
+            .set_squad_project(&squad.id, &project.id, "/authorized/workspace")
+            .unwrap();
+        let error = store.forget_unreferenced_project(&project.id).unwrap_err();
+        assert!(matches!(error, ProjectReferenceError::ProjectInUse));
+        assert!(error.to_string().contains("squads"));
+        assert!(store.get_project(&project.id).unwrap().is_some());
     }
 
     #[test]

@@ -120,8 +120,8 @@ try {
   assert.deepEqual((await get(a.id)).dependencies, [b.id]);
   const updated = await ok('tasks.update', { id: c.id, title: `${prefix}-updated`, description: 'persisted details', agent: 'claude', projectId: null, dependencies: [] });
   assert.equal(updated.description, 'persisted details');
-  await denied('tasks.create', { title: `${prefix}-bad-parent`, parentId: 'missing-fixture-parent' });
-  await denied('tasks.create', { title: `${prefix}-bad-project`, projectId: 'missing-fixture-project' });
+  await denied('tasks.create', { title: `${prefix}-bad-parent`, agent: 'claude', parentId: 'missing-fixture-parent' });
+  await denied('tasks.create', { title: `${prefix}-bad-project`, agent: 'claude', projectId: 'missing-fixture-project' });
   await denied('tasks.get', { id: 'missing-fixture-task' }, -32001);
   await denied('tasks.accept', { id: c.id });
   await denied('tasks.run', { id: c.id }, -32010, false);

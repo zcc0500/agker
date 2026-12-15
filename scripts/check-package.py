@@ -81,7 +81,7 @@ try:
     require(app, 'server/bin/agker', executable=True)
     require(app, 'server/lib/libatomic.so.1')
     require(app, 'ui/config')
-    for name in ('index.html', 'app.js', 'style.css', 'message-view.js', 'workspace-view.js', 'conversation-feed.js', 'task-view.js', 'lib/model-manager.js', 'lib/panel-resize.js', 'lib/appearance.js', 'lib/collaboration-view.js', 'collaboration.css', 'lib/mobile.js', 'mobile.css', 'vendor/marked.js', 'vendor/purify.js'):
+    for name in ('index.html', 'app.js', 'style.css', 'message-view.js', 'workspace-view.js', 'conversation-feed.js', 'task-view.js', 'lib/model-manager.js', 'lib/panel-resize.js', 'lib/appearance.js', 'lib/readiness.js', 'lib/settings-hub.js', 'lib/collaboration-view.js', 'collaboration.css', 'lib/mobile.js', 'mobile.css', 'vendor/marked.js', 'vendor/purify.js'):
         require(app, 'server/dist/' + name)
     info_path = app / 'server/build-info.json'
     if info_path.exists():

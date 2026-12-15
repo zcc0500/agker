@@ -59,18 +59,13 @@ fn err(value: impl std::fmt::Display) -> String {
     value.to_string()
 }
 
-pub fn roots() -> Vec<(String, PathBuf)> {
-    let managed = std::env::var_os("AGKER_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("workspaces");
+pub fn roots(app: &App) -> Vec<(String, PathBuf)> {
+    let managed = app.home.join("workspaces");
     // The managed root must exist after a fresh install; otherwise the UI would
     // show an empty root list and no project could ever be registered.
     let _ = fs::create_dir_all(&managed);
     let mut paths = vec![managed];
-    if let Some(extra) = std::env::var_os("AGKER_WORKSPACE_ROOTS") {
-        paths.extend(std::env::split_paths(&extra));
-    }
+    paths.extend(app.workspace_roots.iter().cloned());
     let mut out = Vec::new();
     for path in paths {
         if let Ok(real) = fs::canonicalize(&path)
@@ -94,7 +89,10 @@ pub fn project_path(app: &App, project_id: &str) -> Result<PathBuf> {
         .map_err(err)?
         .ok_or_else(|| "project not found".to_string())?;
     let root = fs::canonicalize(&project.path).map_err(err)?;
-    if !roots().iter().any(|(_, allowed)| root.starts_with(allowed)) {
+    if !roots(app)
+        .iter()
+        .any(|(_, allowed)| root.starts_with(allowed))
+    {
         return Err("project is no longer under an allowed workspace root".into());
     }
     Ok(root)
@@ -201,7 +199,7 @@ pub async fn dispatch(app: &App, method: &str, params: &Value) -> Result<Value> 
     }
     match method {
         "workspace.capabilities" => Ok(
-            json!({"roots":roots().iter().map(|(id,path)| json!({"id":id,"path":path})).collect::<Vec<_>>(),"commandsEnabled":std::env::var("AGKER_ALLOW_COMMANDS").as_deref()==Ok("1"),"fileLimit":FILE_LIMIT,"pty":false,"gitWrite":false,"sandbox":false}),
+            json!({"roots":roots(app).iter().map(|(id,path)| json!({"id":id,"path":path})).collect::<Vec<_>>(),"commandsEnabled":std::env::var("AGKER_ALLOW_COMMANDS").as_deref()==Ok("1"),"fileLimit":FILE_LIMIT,"pty":false,"gitWrite":false,"sandbox":false}),
         ),
         "projects.list" => Ok(serde_json::to_value(
             app.store
@@ -215,7 +213,7 @@ pub async fn dispatch(app: &App, method: &str, params: &Value) -> Result<Value> 
             confirmed(params)?;
             let raw = required(params, "path")?;
             let path = fs::canonicalize(raw).map_err(err)?;
-            let allowed = roots().iter().any(|(_, root)| path.starts_with(root));
+            let allowed = roots(app).iter().any(|(_, root)| path.starts_with(root));
             if !allowed || !path.is_dir() {
                 return Err(
                     "project must be an existing directory inside an allowed workspace root".into(),
@@ -311,11 +309,10 @@ pub async fn dispatch(app: &App, method: &str, params: &Value) -> Result<Value> 
             if current.revision != expected {
                 return Err("file revision conflict: reopen the file before saving".into());
             }
-            let metadata = fs::metadata(&path).map_err(err)?;
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::PermissionsExt;
-                metadata.permissions().mode()
+                fs::metadata(&path).map_err(err)?.permissions().mode()
             };
             let temp = path.with_file_name(format!(".agker-write-{}.tmp", uuid::Uuid::new_v4()));
             let mut options = OpenOptions::new();
@@ -493,6 +490,7 @@ fn commands_allowed() -> bool {
     std::env::var("AGKER_ALLOW_COMMANDS").as_deref() == Ok("1")
 }
 
+#[cfg(target_os = "linux")]
 fn parse_ports(text: &str, ipv6: bool) -> Vec<Value> {
     text.lines()
         .skip(1)

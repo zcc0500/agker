@@ -38,6 +38,8 @@ pub enum ChatError {
     Busy(String),
     RequestConflict,
     NotRunning,
+    NotCurrent,
+    AlreadyTerminal(String),
     MissingSession,
     InvalidCursor,
 }
@@ -54,6 +56,8 @@ impl std::fmt::Display for ChatError {
             Self::Busy(id) => write!(f, "conversation already running: {id}"),
             Self::RequestConflict => write!(f, "requestId already used with different input"),
             Self::NotRunning => write!(f, "turn is no longer running"),
+            Self::NotCurrent => write!(f, "cancel target does not match the current run"),
+            Self::AlreadyTerminal(status) => write!(f, "turn is already terminal: {status}"),
             Self::MissingSession => write!(
                 f,
                 "cannot continue: the previous turn returned no resumable native session ID; start a new conversation"
@@ -225,6 +229,68 @@ impl Store {
             duplicate: false,
             first_seq: event.seq,
         })
+    }
+
+    /// Read a run's persisted state without changing it.
+    pub fn chat_run(&self, run_id: &str) -> Result<Option<ChatRun>, ChatError> {
+        Ok(self
+            .conn
+            .query_row(&format!("{RUN_SELECT} WHERE id=?1"), [run_id], run_from)
+            .optional()?)
+    }
+
+    /// Atomically cancel a running run. Optional identifiers fence stale UI requests.
+    /// Repeating cancellation of the same cancelled run is idempotent.
+    pub fn chat_cancel(
+        &self,
+        run_id: &str,
+        request_id: Option<&str>,
+        conversation_id: Option<&str>,
+    ) -> Result<ChatRun, ChatError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let run = tx
+            .query_row(&format!("{RUN_SELECT} WHERE id=?1"), [run_id], run_from)
+            .optional()?
+            .ok_or(ChatError::NotFound)?;
+        let stored_request: Option<String> = tx.query_row(
+            "SELECT request_id FROM chat_runs WHERE id=?1",
+            [run_id],
+            |row| row.get(0),
+        )?;
+        if request_id.is_some_and(|id| stored_request.as_deref() != Some(id))
+            || conversation_id.is_some_and(|id| run.conversation_id != id)
+        {
+            return Err(ChatError::NotCurrent);
+        }
+        if run.status == "cancelled" {
+            tx.commit()?;
+            return Ok(run);
+        }
+        if run.status != "running" {
+            return Err(ChatError::AlreadyTerminal(run.status));
+        }
+        let changed = tx.execute(
+            "UPDATE chat_runs SET status='cancelled',error='cancelled by user',updated_at=?1 WHERE id=?2 AND status='running'",
+            params![now(), run_id],
+        )?;
+        if changed != 1 {
+            return Err(ChatError::AlreadyTerminal(run.status));
+        }
+        append(
+            &tx,
+            &run,
+            json!({
+                "type": "cancelled",
+                "status": "cancelled",
+                "text": "cancelled by user",
+                "error": "cancelled by user",
+                "code": -1,
+                "parseErrors": 0
+            }),
+        )?;
+        let cancelled = tx.query_row(&format!("{RUN_SELECT} WHERE id=?1"), [run_id], run_from)?;
+        tx.commit()?;
+        Ok(cancelled)
     }
 
     pub fn chat_append(&self, run_id: &str, event: Value) -> Result<ChatEvent, ChatError> {
@@ -524,6 +590,107 @@ mod tests {
             Err(ChatError::NotRunning)
         ));
     }
+    #[test]
+    fn cancel_is_atomic_fenced_idempotent_and_rejects_late_writes() {
+        let store = Store::open_memory().unwrap();
+        let conversation = store.create_conversation("plain chat", None).unwrap();
+        let claim = store
+            .chat_begin(&conversation.id, "hello", Some("request-1"), "fp")
+            .unwrap();
+        assert!(matches!(
+            store.chat_cancel(&claim.run.id, Some("wrong"), None),
+            Err(ChatError::NotCurrent)
+        ));
+        assert!(matches!(
+            store.chat_cancel(&claim.run.id, None, Some("wrong")),
+            Err(ChatError::NotCurrent)
+        ));
+        assert_eq!(
+            store
+                .chat_history(&conversation.id, 0, 20)
+                .unwrap()
+                .run
+                .unwrap()
+                .status,
+            "running"
+        );
+        let cancelled = store
+            .chat_cancel(&claim.run.id, Some("request-1"), Some(&conversation.id))
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        let history = store.chat_history(&conversation.id, 0, 20).unwrap();
+        assert_eq!(history.run.as_ref().unwrap().status, "cancelled");
+        assert_eq!(
+            history.events.last().unwrap().event,
+            json!({
+                "type": "cancelled",
+                "status": "cancelled",
+                "text": "cancelled by user",
+                "error": "cancelled by user",
+                "code": -1,
+                "parseErrors": 0
+            })
+        );
+        let event_count = history.events.len();
+        assert_eq!(
+            store
+                .chat_cancel(&claim.run.id, Some("request-1"), Some(&conversation.id))
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+        assert_eq!(
+            store
+                .chat_history(&conversation.id, 0, 20)
+                .unwrap()
+                .events
+                .len(),
+            event_count
+        );
+        assert!(matches!(
+            store.chat_append(&claim.run.id, json!({"type":"late"})),
+            Err(ChatError::NotRunning)
+        ));
+        assert!(matches!(
+            store.chat_finish(&claim.run.id, "late", None, 0, 0),
+            Err(ChatError::NotRunning)
+        ));
+        assert_eq!(store.list_messages(&conversation.id).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .chat_history(&conversation.id, 0, 20)
+                .unwrap()
+                .run
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn cancel_does_not_rewrite_completed_or_failed_runs() {
+        let store = Store::open_memory().unwrap();
+        let conversation = store.create_conversation("terminal", None).unwrap();
+        let success = store.chat_begin(&conversation.id, "ok", None, "1").unwrap();
+        store
+            .chat_finish(&success.run.id, "done", None, 0, 0)
+            .unwrap();
+        assert!(matches!(
+            store.chat_cancel(&success.run.id, None, None),
+            Err(ChatError::AlreadyTerminal(status)) if status == "completed"
+        ));
+        let failure = store
+            .chat_begin(&conversation.id, "fail", None, "2")
+            .unwrap();
+        store
+            .chat_finish(&failure.run.id, "", Some("failure"), 1, 0)
+            .unwrap();
+        assert!(matches!(
+            store.chat_cancel(&failure.run.id, None, None),
+            Err(ChatError::AlreadyTerminal(status)) if status == "failed"
+        ));
+    }
+
     #[test]
     fn context_scope_resumes_same_binding_but_a_b_a_starts_fresh_contexts() {
         let store = Store::open_memory().unwrap();

@@ -7,6 +7,8 @@ mod acp_tests;
 pub mod install;
 pub mod launch;
 pub mod runtime;
+#[cfg(test)]
+mod tool_approval;
 pub mod turn;
 
 pub use install::{

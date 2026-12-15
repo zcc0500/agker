@@ -89,6 +89,7 @@ pub enum TurnEvent {
         text: String,
         is_error: bool,
     },
+    /// The watcher finished. Code `-1` can also mean exit was unconfirmed.
     Exited {
         code: i32,
     },
@@ -101,20 +102,42 @@ pub struct TurnResult {
     pub parse_errors: usize,
 }
 
-/// Handle to a running turn. Events fire on the callback; `wait` resolves once
-/// the process exited and `Exited` has been emitted.
+/// A cloneable capability to request cancellation of a running turn.
+///
+/// The first call that delivers the request returns `true`; later calls, or
+/// calls after the watcher stops accepting requests, return `false`. Sending a
+/// request does not confirm that the process has stopped. If the watcher acts
+/// on the request, it emits an error `Result` event and `Exited` with code `-1`.
+#[derive(Clone)]
+pub struct TurnCancelHandle {
+    cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+impl TurnCancelHandle {
+    /// Request cancellation once. Safe to call concurrently from multiple threads.
+    pub fn cancel(&self) -> bool {
+        let sender = lock(&self.cancel).take();
+        sender.is_some_and(|sender| sender.send(()).is_ok())
+    }
+}
+
+/// Handle to a running turn. Events fire on the callback. Dropping this handle
+/// does not request cancellation while a shared `TurnCancelHandle` clone lives.
 pub struct TurnHandle {
     parse_errors: Arc<AtomicUsize>,
     exit: tokio::task::JoinHandle<io::Result<i32>>,
-    cancel: Option<oneshot::Sender<()>>,
+    cancel: TurnCancelHandle,
 }
 
 impl TurnHandle {
     /// Request cancellation; `wait` still drains output and emits `Exited` last.
     pub fn cancel(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
-        }
+        let _ = self.cancel.cancel();
+    }
+
+    /// Obtain a cloneable cancellation capability for another owner.
+    pub fn cancel_handle(&self) -> TurnCancelHandle {
+        self.cancel.clone()
     }
 
     /// Live count of stdout lines that were not valid JSON.
@@ -122,7 +145,9 @@ impl TurnHandle {
         self.parse_errors.load(Ordering::Relaxed)
     }
 
-    /// Waits for process exit, the trailing `Exited` event, and script cleanup.
+    /// Waits for the watcher, the trailing `Exited` event, and script cleanup.
+    /// A cancelled turn with confirmed child exit returns `Ok` with code `-1`.
+    /// If waiting for the child fails or times out, this returns an I/O error.
     pub async fn wait(self) -> io::Result<TurnResult> {
         let code = self
             .exit
@@ -479,6 +504,14 @@ fn run_inner(
             Err(err) => return Err(err),
         }
     };
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdout"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
     let parse_errors = Arc::new(AtomicUsize::new(0));
     let sink: SharedSink = Arc::new(Mutex::new(EventSink {
         on_event: Box::new(on_event),
@@ -489,65 +522,88 @@ fn run_inner(
     }));
     emit_started(&sink);
     let (cancel, mut cancelled) = oneshot::channel();
+    let cancel = TurnCancelHandle {
+        cancel: Arc::new(Mutex::new(Some(cancel))),
+    };
     let errors = Arc::clone(&parse_errors);
     let exit = Handle::current().spawn(async move {
         let stderr = child.stderr.take();
         let diagnostics = tokio::spawn(async move {
             if let Some(mut stderr) = stderr {
                 let mut buffer = [0u8; 4096];
-                while let Ok(size) = stderr.read(&mut buffer).await { if size == 0 { break; } }
+                while let Ok(size) = stderr.read(&mut buffer).await {
+                    if size == 0 {
+                        break;
+                    }
+                }
             }
         });
         let mode = profile.mode;
-        let stdout = child.stdout.take().ok_or_else(|| io::Error::other("missing stdout"))?;
-        let stdin = child.stdin.take().ok_or_else(|| io::Error::other("missing stdin"))?;
         let reader_sink = Arc::clone(&sink);
         let mut reader = tokio::spawn(async move {
             if mode == OutputMode::Acp {
                 crate::acp::drive(stdout, stdin, &spec, &reader_sink, &errors).await
             } else {
-                let input = tokio::spawn(async move {
+                let input = async move {
                     let mut stdin = stdin;
-                    if let Some(input) = profile.stdin { stdin.write_all(input.as_bytes()).await?; }
+                    if let Some(input) = profile.stdin {
+                        stdin.write_all(input.as_bytes()).await?;
+                    }
                     stdin.shutdown().await
-                });
+                };
                 let lines = Arc::new(AtomicUsize::new(0));
                 let mut callback = line_callback(mode, &reader_sink, &lines, &errors);
                 let mut stdout = BufReader::new(stdout).lines();
-                let outcome = async { while let Some(line) = stdout.next_line().await? { callback("stdout", line); } Ok(()) }.await;
-                let _ = input.await;
+                let output = async {
+                    while let Some(line) = stdout.next_line().await? {
+                        callback("stdout", line);
+                    }
+                    Ok(())
+                };
+                let (outcome, _) = tokio::join!(output, input);
                 outcome
             }
         });
         let mut protocol_done = false;
+        let mut acp_deadline = None;
         let mut was_cancelled = false;
         let mut managed_stop = false;
         let group_pid = child.id();
-        let status = tokio::select! {
-            status = child.wait() => status,
-            result = &mut reader => {
-                protocol_done = true;
-                if let Err(error) = result.unwrap_or_else(|error| Err(io::Error::other(error.to_string()))) {
-                    emit(&sink, TurnEvent::Result { text: error.to_string(), is_error: true });
-                }
-                if mode == OutputMode::Acp {
-                    match tokio::time::timeout(Duration::from_millis(100), child.wait()).await {
-                        Ok(status) => status,
-                        Err(_) => {
-                            managed_stop = true;
-                            terminate(&mut child).await;
-                            child.wait().await
-                        }
+        let status = loop {
+            tokio::select! {
+                status = child.wait() => break status,
+                result = &mut reader, if !protocol_done => {
+                    protocol_done = true;
+                    if let Err(error) = result.unwrap_or_else(|error| Err(io::Error::other(error.to_string()))) {
+                        emit(&sink, TurnEvent::Result { text: error.to_string(), is_error: true });
                     }
-                } else { child.wait().await }
-            }
-            _ = &mut cancelled => {
-                was_cancelled = true;
-                emit(&sink, TurnEvent::Result { text: "Turn cancelled".into(), is_error: true });
-                terminate(&mut child).await;
-                child.wait().await
+                    if mode == OutputMode::Acp {
+                        acp_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(100));
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = acp_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if acp_deadline.is_some() => {
+                    // Preserve the real exit status if the child exited at the deadline.
+                    match child.try_wait() {
+                        Ok(None) => {}
+                        Ok(Some(status)) => break Ok(status),
+                        Err(error) => break Err(error),
+                    }
+                    managed_stop = true;
+                    cancelled.close();
+                    break terminate(&mut child).await;
+                }
+                _ = &mut cancelled => {
+                    was_cancelled = true;
+                    emit(&sink, TurnEvent::Result { text: "Turn cancelled".into(), is_error: true });
+                    break terminate(&mut child).await;
+                }
             }
         };
+        drop(cancelled);
         if !protocol_done {
             match tokio::time::timeout(Duration::from_secs(2), &mut reader).await {
                 Ok(Ok(Ok(()))) => {},
@@ -562,11 +618,18 @@ fn run_inner(
         }
         diagnostics.abort();
         let _ = diagnostics.await;
-        let raw_code = status.as_ref().ok().and_then(|status| status.code()).unwrap_or(-1);
-        let code = if was_cancelled { -1 } else if mode == OutputMode::Acp && managed_stop {
-            if lock(&sink).failed { 1 } else { 0 }
-        } else { raw_code };
-        if code != 0 && !was_cancelled {
+        let code = match &status {
+            Err(error) => {
+                emit(&sink, TurnEvent::Result { text: error.to_string(), is_error: true });
+                -1
+            }
+            Ok(_) if was_cancelled => -1,
+            Ok(_) if managed_stop => {
+                if lock(&sink).failed { 1 } else { 0 }
+            }
+            Ok(status) => status.code().unwrap_or(-1),
+        };
+        if status.is_ok() && code != 0 && !was_cancelled {
             emit(&sink, TurnEvent::Result { text: format!("Agent process exited with code {code}"), is_error: true });
         }
         emit(&sink, TurnEvent::Exited { code });
@@ -576,7 +639,7 @@ fn run_inner(
     Ok(TurnHandle {
         parse_errors,
         exit,
-        cancel: Some(cancel),
+        cancel,
     })
 }
 
@@ -750,23 +813,43 @@ fn events_from_value(value: &Value) -> Vec<TurnEvent> {
     events
 }
 
-async fn terminate(child: &mut Child) {
+/// Attempts process-group termination on Unix. On non-Unix, only the direct
+/// child is killed; descendants/process groups are not guaranteed to stop.
+async fn terminate(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     kill_group(child.id()).await;
     let _ = child.start_kill();
+    wait_after_termination(child.wait(), Duration::from_secs(2)).await
+}
+
+async fn wait_after_termination(
+    wait: impl Future<Output = io::Result<std::process::ExitStatus>>,
+    timeout: Duration,
+) -> io::Result<std::process::ExitStatus> {
+    tokio::time::timeout(timeout, wait).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Timed out waiting for the child process to exit after termination was requested",
+        )
+    })?
 }
 async fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
         // Only the process group created by this turn, never a name-matched PID.
-        let _ = Command::new("/bin/kill")
+        let mut command = Command::new("/bin/kill");
+        command
             .args(["-KILL", "--", &format!("-{pid}")])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .await;
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), command.status()).await;
     }
     #[cfg(not(unix))]
-    let _ = pid;
+    {
+        // No process-group termination implementation is available on non-Unix.
+        // Child::start_kill still targets the direct child, not its descendants.
+        let _ = pid;
+    }
 }
 
 fn write_temp_script(script: &str) -> io::Result<PathBuf> {
@@ -831,6 +914,155 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn shared_cancel_handle_is_thread_safe_and_idempotent() {
+        let (sender, mut receiver) = oneshot::channel();
+        let handle = TurnCancelHandle {
+            cancel: Arc::new(Mutex::new(Some(sender))),
+        };
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let workers = (0..2)
+            .map(|_| {
+                let handle = handle.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    handle.cancel()
+                })
+            })
+            .collect::<Vec<_>>();
+        barrier.wait();
+        let delivered = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|sent| *sent)
+            .count();
+        assert_eq!(delivered, 1);
+        assert!(receiver.try_recv().is_ok());
+        assert!(!handle.cancel());
+
+        let (sender, receiver) = oneshot::channel::<()>();
+        drop(receiver);
+        let finished = TurnCancelHandle {
+            cancel: Arc::new(Mutex::new(Some(sender))),
+        };
+        assert!(!finished.cancel());
+        assert!(!finished.cancel());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_cancel_is_idempotent_and_cancellation_is_not_success() {
+        let script = "#!/bin/sh\nsleep 2\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"unexpected\",\"is_error\":false}'\n";
+        let events = collector();
+        let handle =
+            run_turn_with_script(script, TurnSpec::new("unused", "hi"), sink_into(&events))
+                .unwrap();
+        let cancel = handle.cancel_handle();
+        let duplicate = cancel.clone();
+        assert!(cancel.cancel());
+        assert!(!duplicate.cancel());
+        let outcome = handle.wait().await.unwrap();
+        assert_eq!(outcome.code, -1);
+        assert!(lock(&events).contains(&TurnEvent::Result {
+            text: "Turn cancelled".into(),
+            is_error: true
+        }));
+        assert_eq!(lock(&events).last(), Some(&TurnEvent::Exited { code: -1 }));
+    }
+
+    #[tokio::test]
+    async fn termination_wait_timeout_is_an_io_error() {
+        let err = wait_after_termination(std::future::pending(), Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_after_stdout_closes_stops_the_turn() {
+        // An unterminated invalid UTF-8 line produces a reader error only at EOF.
+        // The watcher emits that error after joining the reader, so it is a
+        // deterministic signal to cancel during the post-reader wait.
+        let script = r#"#!/bin/sh
+printf '\377'
+exec 1>&-
+exec sleep 10
+"#;
+        let events = collector();
+        let (reader_done, done) = oneshot::channel();
+        let mut reader_done = Some(reader_done);
+        let mut collect = sink_into(&events);
+        let handle = run_turn_with_script(script, TurnSpec::new("unused", "hi"), move |event| {
+            let is_reader_error = matches!(event, TurnEvent::Result { is_error: true, .. });
+            collect(event);
+            if is_reader_error && let Some(sender) = reader_done.take() {
+                let _ = sender.send(());
+            }
+        })
+        .unwrap();
+        let cancel = handle.cancel_handle();
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .expect("watcher observes stdout reader completion")
+            .unwrap();
+        assert!(cancel.cancel());
+        let outcome = tokio::time::timeout(Duration::from_secs(5), handle.wait())
+            .await
+            .expect("cancellation must not wait for natural process exit")
+            .unwrap();
+        assert_eq!(outcome.code, -1);
+        let events = lock(&events);
+        assert!(events.contains(&TurnEvent::Result {
+            text: "Turn cancelled".into(),
+            is_error: true,
+        }));
+        assert_eq!(events.last(), Some(&TurnEvent::Exited { code: -1 }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_after_wait_is_a_noop() {
+        let handle =
+            run_turn_with_script("#!/bin/sh\nexit 0\n", TurnSpec::new("unused", "hi"), |_| {})
+                .unwrap();
+        let cancel = handle.cancel_handle();
+        assert_eq!(handle.wait().await.unwrap().code, 0);
+        assert!(!cancel.cancel());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_racing_natural_completion_has_one_unambiguous_outcome() {
+        let script = "#!/bin/sh\nsleep 0.05\nexit 0\n";
+        let events = collector();
+        let handle =
+            run_turn_with_script(script, TurnSpec::new("unused", "hi"), sink_into(&events))
+                .unwrap();
+        let cancel = handle.cancel_handle();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if cancel.cancel() {
+                    return true;
+                }
+                std::thread::yield_now();
+            }
+            false
+        });
+        let outcome = handle.wait().await.unwrap();
+        let requested = worker.join().unwrap();
+        if outcome.code == -1 {
+            assert!(lock(&events).contains(&TurnEvent::Result {
+                text: "Turn cancelled".into(),
+                is_error: true
+            }));
+        } else {
+            assert_eq!(outcome.code, 0);
+            let _request_won_send_race = requested; // completion may win the watcher select
+        }
     }
 
     #[tokio::test]

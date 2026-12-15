@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#f8f8f8" />
   <title>Agker 工作台</title>
-  <link rel="stylesheet" href="/style.css?v=20261213r2" />
+  <link rel="stylesheet" href="/style.css?v=20261214v3" />
   <link rel="stylesheet" href="/collaboration.css?v=20261213collab1" />
   <link rel="stylesheet" href="/mobile.css?v=20261213mobile1" />
 </head>
@@ -67,19 +67,20 @@
       <section id="view-chats" class="view chat-view" aria-labelledby="title">
         <div class="chat-heading"><div class="chat-title-wrap"><span class="eyebrow">对话工作区</span><h2 id="title">选择一段会话</h2></div><div class="chat-heading-actions"><label class="project-bind">项目<select id="conversation-project" disabled><option value="">本项目外</option></select></label><span class="agent-chip"><i></i><span id="active-agent">Claude Code</span></span><button id="export-conversation" class="ghost" type="button" disabled>导出 Markdown</button></div></div>
         <div class="run-toolbar"><div id="conversation-run-state" class="conversation-run-state" role="status" aria-live="polite">选择会话查看运行记录</div><button id="retry-conversation" type="button" class="ghost" hidden>重新读取</button></div>
+        <div id="chat-readiness" class="chat-readiness" hidden></div>
         <div id="conversation-loading" class="message-skeleton" role="status" hidden><span></span><span></span><span></span><span class="sr-only">正在读取会话</span></div>
         <div id="messages" class="message-feed" role="log" aria-label="会话消息" aria-live="polite" aria-relevant="additions text" tabindex="0">
-          <div id="welcome-state" class="welcome-state"><div class="welcome-glyph"><span></span><span></span><span></span></div><h3>从一个具体问题开始</h3><p>选择左侧会话，或新建一段对话。Agent 会在这里逐步返回结果。</p><button id="welcome-new" class="text-action" type="button">新建会话 <span aria-hidden="true">↗</span></button></div>
+          <div id="welcome-state" class="welcome-state"><div class="welcome-glyph"><span></span><span></span><span></span></div><h3>从一个具体问题开始</h3><p>普通聊天不需要项目。先确认有可用的 Agent；需要文件或 Git 时再绑定项目。</p><button id="welcome-new" class="text-action" type="button">新建会话 <span aria-hidden="true">↗</span></button></div>
         </div>
         <form id="compose" class="composer" aria-label="发送会话消息">
           <label class="sr-only" for="prompt">给 Agent 的消息</label>
           <textarea id="prompt" rows="2" aria-describedby="compose-shortcuts" disabled placeholder="描述你要完成的工作…（Enter 发送，Shift + Enter 换行）"></textarea>
-          <div class="composer-foot"><span id="compose-shortcuts" class="composer-hint">Enter 发送 · Shift + Enter 换行</span><button id="send" type="submit" disabled><span>发送消息</span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 10h12M10 4.5l5.5 5.5-5.5 5.5"/></svg></button></div>
+          <div class="composer-foot"><span id="compose-shortcuts" class="composer-hint">Enter 发送 · Shift + Enter 换行</span><button id="stop" type="button" hidden aria-label="停止本轮运行"><span>停止</span></button><button id="send" type="submit" disabled><span>发送消息</span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 10h12M10 4.5l5.5 5.5-5.5 5.5"/></svg></button></div>
         </form>
       </section>
 
       <section id="view-tasks" class="view tasks-view" aria-labelledby="tasks-heading" hidden>
-        <div class="page-heading"><div><span class="eyebrow">执行与验收</span><h2 id="tasks-heading">任务板</h2><p>把工作推进到可检查的结果。</p></div><form id="new-task" class="inline-create" aria-label="创建任务"><label class="sr-only" for="task-title">任务标题</label><input id="task-title" placeholder="新增一个任务…" /><button type="submit"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>创建任务</button></form></div>
+        <div class="page-heading"><div><span class="eyebrow">执行与验收</span><h2 id="tasks-heading">任务板</h2><p>把工作推进到可检查的结果。</p></div><form id="new-task" class="inline-create" aria-label="创建任务"><label class="sr-only" for="task-title">任务标题</label><input id="task-title" placeholder="新增一个任务…" /><label class="sr-only" for="task-create-agent">执行 Agent</label><select id="task-create-agent" aria-label="任务执行 Agent"><option value="claude">Claude Code</option></select><button type="submit"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>创建任务</button></form></div>
         <div id="board" class="board" role="region" aria-label="任务状态"></div>
       </section>
 
@@ -93,13 +94,20 @@
               <label for="squad-name">团队名称</label><input id="squad-name" required maxlength="128" placeholder="例如：代码审查小组" />
               <span id="agent-picks-description" class="field-caption">选择已安装且有对话适配的 Agent；不代表已登录。</span>
               <div id="agent-picks" class="picks" role="group" aria-labelledby="agent-picks-description"></div>
+              <label for="squad-create-project">绑定登记项目</label><select id="squad-create-project" aria-describedby="squad-project-help"><option value="">正在读取登记项目…</option></select>
+              <p id="squad-project-help" class="field-caption">团队运行需要登记项目；普通聊天不需要绑定项目。</p><a id="squad-register-project" href="#" hidden>没有可选项目？前往工作区登记</a>
               <button id="squad-create" type="submit">创建团队</button>
             </form>
             <div id="squad-list" class="squads" role="group" aria-label="已创建的团队"></div>
           </section>
           <section class="team-session" aria-labelledby="squad-title">
             <div class="team-session-head"><h3 id="squad-title">尚未选择团队</h3><span class="collab-sequential">顺序交接 · 失败即停止</span></div>
-            <p class="collab-boundary">使用网关默认工作目录，团队未绑定项目。角色指令不限制工具或文件权限；这里不提供并行执行、工作区隔离或工具审批。</p>
+            <form id="squad-project-form" class="collab-project" aria-label="团队项目设置">
+              <label for="squad-project">登记项目<select id="squad-project" aria-describedby="squad-project-status"><option value="">选择项目</option></select></label>
+              <button id="squad-project-save" type="submit" disabled>选择项目</button>
+              <p id="squad-project-status" class="field-caption" role="status">选择团队后绑定项目。</p>
+            </form>
+            <p class="collab-boundary">运行以登记项目目录为 cwd，并冻结本次项目快照；更换绑定仅影响后续运行。角色指令不限制工具或文件权限；工具批准入口关闭且不会向 Agent 授权；ACP permission 请求会使当前回合失败并尝试终止，但不保证不守协议的 Agent 在终止前未执行工具，sessionId/toolCallId 也尚未绑定审批。这里不提供并行执行或工作区隔离。</p>
             <form id="squad-compose" class="team-composer collab-compose" aria-label="发送团队任务">
               <label for="squad-prompt">团队任务</label>
               <textarea id="squad-prompt" rows="3" required placeholder="说明目标、范围以及最后如何判断完成。"></textarea>
@@ -110,7 +118,8 @@
             </form>
             <section class="collab-runs" aria-labelledby="collab-runs-heading">
               <h4 id="collab-runs-heading">运行记录</h4><label for="collab-run-select">查看运行</label><select id="collab-run-select"><option value="">暂无运行</option></select>
-              <div class="collab-run-toolbar"><p id="collab-run-status" role="status" aria-live="polite">暂无运行。配置步骤后启动任务。</p><button id="collab-stop" type="button" class="ghost" hidden>当前步骤完成后停止</button></div>
+              <div class="collab-run-toolbar"><p id="collab-run-status" role="status" aria-live="polite">暂无运行。配置步骤后启动任务。</p><div class="collab-actions"><button id="collab-pause" type="button" class="ghost" hidden>暂停</button><button id="collab-resume" type="button" class="ghost" hidden>继续</button><button id="collab-stop" type="button" class="ghost" hidden>取消运行</button></div></div>
+              <label for="collab-action-reason" class="field-caption">暂停或取消原因（可选，会记录在运行审计中；取消后不可继续）</label><input id="collab-action-reason" maxlength="4096" placeholder="例如：等待维护窗口" />
               <div id="squad-log" class="team-log collab-log" aria-label="协作步骤记录" tabindex="0"></div>
               <form id="collab-review" class="collab-review" aria-label="验收最终结果" hidden>
                 <h4>人工验收最终结果</h4><p class="field-caption">Agent 复核不等于人工验收；这里只记录最终决议，不触发重新执行。</p>
@@ -129,7 +138,7 @@
         <div class="agent-table-wrap"><div class="agent-table-head"><span>名称</span><span>状态与版本</span><span>操作</span></div><div id="agent-manager" class="agents" role="group" aria-label="本机智能体安装与版本"></div></div>
       </section>
 
-      <section id="view-settings" class="view settings-view" aria-label="设置" hidden></section>
+      <section id="view-settings" class="view settings-view" aria-label="集中设置" hidden></section>
       <section id="view-workspace" class="view workspace-view" aria-label="工作区" hidden></section>
       <section id="view-models" class="view models-view" aria-labelledby="models-heading" aria-describedby="models-description" hidden>
         <div class="page-heading"><div><span class="eyebrow">模型路由</span><h2 id="models-heading">模型连接</h2><p id="models-description">管理服务商连接，并为支持第三方模型的 Agent 分别选择模型。可用操作以当前 Agent 的能力为准。</p></div></div>
@@ -137,6 +146,6 @@
       </section>
     </main>
   </div>
-  <script type="module" src="/app.js?v=20261213r2"></script>
+  <script type="module" src="/app.js?v=20261215b3"></script>
 </body>
 </html>

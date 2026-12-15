@@ -39,7 +39,7 @@ class Checks(unittest.TestCase):
         outer += [file('cmd/' + name, b'#!/bin/bash\n', 0o755) for name in hooks]
         outer += [file(name) for name in ('config/privilege', 'config/resource', 'ICON.PNG', 'ICON_256.PNG')]
         app = [file('server/bin/agker', b'not-executed', 0o755), file('server/lib/libatomic.so.1'), file('ui/config')]
-        app += [file('server/dist/' + name) for name in ('index.html', 'app.js', 'style.css', 'message-view.js', 'workspace-view.js', 'conversation-feed.js', 'task-view.js', 'lib/model-manager.js', 'lib/panel-resize.js', 'lib/appearance.js', 'lib/collaboration-view.js', 'collaboration.css', 'lib/mobile.js', 'mobile.css', 'vendor/marked.js', 'vendor/purify.js')]
+        app += [file('server/dist/' + name) for name in ('index.html', 'app.js', 'style.css', 'message-view.js', 'workspace-view.js', 'conversation-feed.js', 'task-view.js', 'lib/model-manager.js', 'lib/panel-resize.js', 'lib/appearance.js', 'lib/readiness.js', 'lib/settings-hub.js', 'lib/collaboration-view.js', 'collaboration.css', 'lib/mobile.js', 'mobile.css', 'vendor/marked.js', 'vendor/purify.js')]
         app += list(additions)
         if mutation:
             app = mutation(app)
@@ -100,6 +100,11 @@ class Checks(unittest.TestCase):
 
     def test_missing_appearance_is_rejected(self):
         self.check_rejected(mutation=lambda rows: [r for r in rows if r[0] != 'server/dist/lib/appearance.js'], expected='Missing/empty required file')
+
+    def test_missing_readiness_or_settings_hub_is_rejected(self):
+        for asset in ('lib/readiness.js', 'lib/settings-hub.js'):
+            with self.subTest(asset=asset):
+                self.check_rejected(mutation=lambda rows: [r for r in rows if r[0] != 'server/dist/' + asset], expected='Missing/empty required file')
 
     def test_missing_collaboration_or_mobile_is_rejected(self):
         for asset in ('lib/collaboration-view.js', 'collaboration.css', 'lib/mobile.js', 'mobile.css'):

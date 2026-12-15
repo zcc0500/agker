@@ -5,6 +5,8 @@ use agker_store::model_routing::{AgentModelRoute, ProviderSave};
 fn app() -> App {
     App {
         port: 0,
+        home: std::env::temp_dir(),
+        workspace_roots: Vec::new(),
         token: Arc::new("routing-fixture-token".into()),
         public_dir: Arc::new(String::new()),
         store: Arc::new(Mutex::new(Store::open_memory().unwrap())),

@@ -9,6 +9,7 @@ mod conversation_config;
 pub mod model_routing;
 mod projects;
 pub mod search;
+pub mod skill_config;
 pub mod task_conversations;
 pub mod task_workflow;
 pub use collaboration::{
@@ -16,6 +17,7 @@ pub use collaboration::{
     CollaborationStep, CollaborationStepInput,
 };
 pub use conversation_config::ProjectReferenceError;
+pub use skill_config::{SkillConfig, SkillError};
 pub use task_conversations::TaskConversationLink;
 pub use task_workflow::{TaskDetails, TaskEdit, TaskEvent, TaskRun, TaskWorkflowError};
 
@@ -112,6 +114,7 @@ pub struct Squad {
     pub name: String,
     pub created_at: i64,
     pub members: Vec<String>,
+    pub project_id: Option<String>,
 }
 
 fn now() -> i64 {
@@ -158,6 +161,12 @@ impl Store {
         conn.execute_batch(MIGRATIONS)?;
         ensure_column(&conn, "messages", "agent", "TEXT")?;
         ensure_column(&conn, "tasks", "parent_id", "TEXT")?;
+        ensure_column(
+            &conn,
+            "squads",
+            "project_id",
+            "TEXT REFERENCES projects(id)",
+        )?;
         // The index lives outside MIGRATIONS because an old tasks table has no parent_id column
         // until ensure_column runs.
         conn.execute_batch("CREATE INDEX IF NOT EXISTS tasks_by_parent ON tasks(parent_id);")?;
@@ -344,12 +353,26 @@ impl Store {
     }
 
     pub fn create_squad(&self, name: &str, agents: &[&str]) -> rusqlite::Result<Squad> {
+        self.create_squad_for_project(name, agents, None)
+    }
+
+    pub fn create_squad_for_project(
+        &self,
+        name: &str,
+        agents: &[&str],
+        project_id: Option<&str>,
+    ) -> rusqlite::Result<Squad> {
         let id = uuid::Uuid::new_v4().to_string();
         let t = now();
         let tx = self.conn.unchecked_transaction()?;
+        if let Some(project_id) = project_id
+            && self.get_project(project_id)?.is_none()
+        {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         tx.execute(
-            "INSERT INTO squads (id,name,created_at) VALUES (?1,?2,?3)",
-            params![id, name, t],
+            "INSERT INTO squads (id,name,created_at,project_id) VALUES (?1,?2,?3,?4)",
+            params![id, name, t, project_id],
         )?;
         let mut members: Vec<String> = Vec::new();
         for agent in agents {
@@ -369,6 +392,7 @@ impl Store {
             name: name.to_string(),
             created_at: t,
             members,
+            project_id: project_id.map(str::to_string),
         })
     }
 
@@ -384,26 +408,56 @@ impl Store {
         self.squad_members_from(squad_id)
     }
 
+    pub fn set_squad_project(
+        &self,
+        squad_id: &str,
+        project_id: &str,
+        canonical_path: &str,
+    ) -> Result<(), crate::CollaborationError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND path=?2)",
+            params![project_id, canonical_path],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(crate::CollaborationError::InvalidInput(
+                "project must be registered at its canonical path".into(),
+            ));
+        }
+        let changed = tx.execute(
+            "UPDATE squads SET project_id=?2 WHERE id=?1",
+            params![squad_id, project_id],
+        )?;
+        if changed == 0 {
+            return Err(crate::CollaborationError::NotFound);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_squad(&self, id: &str) -> rusqlite::Result<Option<Squad>> {
         let found = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT id,name,created_at FROM squads WHERE id=?1")?;
+                .prepare("SELECT id,name,created_at,project_id FROM squads WHERE id=?1")?;
             let mut rows = stmt.query_map([id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })?;
             rows.next().transpose()?
         };
         match found {
-            Some((id, name, created_at)) => Ok(Some(Squad {
+            Some((id, name, created_at, project_id)) => Ok(Some(Squad {
                 members: self.squad_members_from(&id)?,
                 id,
                 name,
                 created_at,
+                project_id,
             })),
             None => Ok(None),
         }
@@ -457,25 +511,27 @@ impl Store {
 
     pub fn list_squads(&self) -> rusqlite::Result<Vec<Squad>> {
         let raw = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id,name,created_at FROM squads ORDER BY created_at DESC")?;
+            let mut stmt = self.conn.prepare(
+                "SELECT id,name,created_at,project_id FROM squads ORDER BY created_at DESC",
+            )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut squads = Vec::with_capacity(raw.len());
-        for (id, name, created_at) in raw {
+        for (id, name, created_at, project_id) in raw {
             squads.push(Squad {
                 members: self.squad_members_from(&id)?,
                 id,
                 name,
                 created_at,
+                project_id,
             });
         }
         Ok(squads)

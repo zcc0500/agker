@@ -1,10 +1,18 @@
 use super::*;
 use serde_json::json;
 
+// Squad runs require a registered project binding; this fixture stands in for the
+// work-space registration step without touching any real directory.
+const FIXTURE_PATH: &str = "/fixture/registered-project";
+
 fn setup() -> (Store, String) {
     let store = Store::open_memory().unwrap();
+    let project = store.save_project("fixture", FIXTURE_PATH).unwrap();
     let squad = store
         .create_squad("review team", &["claude", "codex"])
+        .unwrap();
+    store
+        .set_squad_project(&squad.id, &project.id, FIXTURE_PATH)
         .unwrap();
     (store, squad.id)
 }
@@ -14,6 +22,7 @@ fn input(agent: &str, role: &str, instruction: &str) -> CollaborationStepInput {
         agent: agent.into(),
         role: role.into(),
         instruction: instruction.into(),
+        skill_refs: Vec::new(),
     }
 }
 
@@ -27,6 +36,46 @@ fn start(
         .collaboration_start(squad_id, "prompt", request_id, steps)
         .unwrap()
         .run
+}
+
+#[test]
+fn configured_skill_refs_are_validated_and_frozen() {
+    let (store, squad) = setup();
+    let config = crate::SkillConfig {
+        id: "skill-a".into(),
+        name: "A".into(),
+        description: "note".into(),
+        agents: vec!["claude".into()],
+    };
+    store.save_skill(config, &["claude", "codex"]).unwrap();
+    let mut good = input("claude", "role", "instruction");
+    good.skill_refs = vec!["skill-a".into()];
+    let run = start(&store, &squad, "with-skill", &[good.clone()]);
+    assert_eq!(run.steps[0].skill_refs, ["skill-a"]);
+    store.collaboration_cancel(&run.id).unwrap();
+    let mut missing = good.clone();
+    missing.skill_refs = vec!["missing".into()];
+    assert!(matches!(
+        store.collaboration_start(&squad, "prompt", "missing-ref", &[missing]),
+        Err(CollaborationError::InvalidInput(_))
+    ));
+    let mut wrong_agent = good.clone();
+    wrong_agent.agent = "codex".into();
+    assert!(matches!(
+        store.collaboration_start(&squad, "prompt", "wrong-agent", &[wrong_agent]),
+        Err(CollaborationError::InvalidInput(_))
+    ));
+    let mut duplicate = good.clone();
+    duplicate.skill_refs.push("skill-a".into());
+    assert!(matches!(
+        store.collaboration_start(&squad, "prompt", "duplicate-ref", &[duplicate]),
+        Err(CollaborationError::InvalidInput(_))
+    ));
+    let legacy = CollaborationStepInput::deserialize(
+        json!({"agent":"claude","role":"legacy","instruction":"old"}),
+    )
+    .unwrap();
+    assert!(legacy.skill_refs.is_empty());
 }
 
 fn bind(store: &Store, run: &CollaborationRun, position: usize) -> CollaborationRun {
@@ -529,14 +578,252 @@ fn recovery_fails_orphaned_runs_skips_pending_and_is_idempotent() {
     bind(&store, &run, 0);
     assert_eq!(store.collaboration_recover_interrupted().unwrap(), 1);
     let recovered = store.collaboration_get(&run.id).unwrap().unwrap();
-    assert_eq!(recovered.status, "failed");
+    // A restart is never reported as success, and an unknown delivery is never replayed.
+    assert_eq!(recovered.status, "needs_attention");
     assert_eq!(recovered.steps[0].status, "failed");
-    assert!(recovered.steps[0].error.contains("restarted"));
-    assert_eq!(recovered.steps[1].status, "skipped");
-    assert_eq!(store.collaboration_recover_interrupted().unwrap(), 0);
+    assert!(recovered.steps[0].error.contains("unknown"));
+    assert_eq!(recovered.steps[1].status, "pending");
+    assert_eq!(recovered.events.last().unwrap().kind, "needs_attention");
+    assert!(matches!(
+        store.collaboration_resume(&run.id),
+        Err(CollaborationError::InvalidTransition)
+    ));
     assert!(matches!(
         store.collaboration_step_finish(&run.id, &run.steps[0].id, "late", None),
         Err(CollaborationError::StaleStep)
+    ));
+    // Idempotent second startup.
+    assert_eq!(store.collaboration_recover_interrupted().unwrap(), 0);
+    let cancelled = store
+        .collaboration_cancel_with_reason(&run.id, Some("未知投递，人工终止"))
+        .unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert_eq!(cancelled.steps[1].status, "skipped");
+    assert!(cancelled.cancel_reason.contains("未知投递"));
+}
+
+#[test]
+fn recovery_pauses_runs_without_an_executor_and_resume_continues_from_the_snapshot() {
+    let (store, squad) = setup();
+    let run = start(
+        &store,
+        &squad,
+        "recovery-paused",
+        &[
+            input("claude", "one", "first"),
+            input("codex", "two", "second"),
+        ],
+    );
+    bind(&store, &run, 0);
+    let between = store
+        .collaboration_step_finish(&run.id, &run.steps[0].id, "finished first", None)
+        .unwrap();
+    assert_eq!(between.status, "running");
+    assert_eq!(store.collaboration_recover_interrupted().unwrap(), 1);
+    let paused = store.collaboration_get(&run.id).unwrap().unwrap();
+    assert_eq!(paused.status, "paused");
+    assert_eq!(paused.steps[0].status, "done");
+    assert_eq!(paused.steps[0].output, "finished first");
+    assert_eq!(paused.steps[1].status, "pending");
+    assert_eq!(paused.events.last().unwrap().kind, "paused");
+    assert_eq!(store.collaboration_recover_interrupted().unwrap(), 0);
+
+    let resumed = store.collaboration_resume(&run.id).unwrap();
+    assert_eq!(resumed.status, "running");
+    assert_eq!(resumed.steps[0].output, "finished first");
+    assert_eq!(resumed.steps[1].status, "pending");
+    assert_eq!(resumed.events.last().unwrap().kind, "resumed");
+    let next = bind(&store, &resumed, 1);
+    assert_eq!(next.steps[1].status, "running");
+}
+
+#[test]
+fn paused_state_is_stored_as_a_flag_so_legacy_status_checks_stay_valid() {
+    let (store, squad) = setup();
+    let run = start(
+        &store,
+        &squad,
+        "pause-flag",
+        &[input("claude", "one", "first")],
+    );
+    bind(&store, &run, 0);
+    let paused = store.collaboration_pause(&run.id, None).unwrap();
+    assert_eq!(paused.status, "paused");
+    let (raw, flag): (String, String) = store
+        .conn
+        .query_row(
+            "SELECT status,run_flag FROM collaboration_runs WHERE id=?1",
+            [&run.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(raw, "running", "paused must not need a new status value");
+    assert_eq!(flag, "paused");
+    // Terminal transitions clear the flag so the visible state is the stored one.
+    let review = store
+        .collaboration_step_finish(&run.id, &run.steps[0].id, "kept", None)
+        .unwrap();
+    assert_eq!(review.status, "review");
+    assert_eq!(review.steps[0].status, "done");
+    assert_eq!(review.steps[0].output, "kept");
+    assert_eq!(review.events.last().unwrap().kind, "review");
+    assert!(matches!(
+        store.collaboration_resume(&run.id),
+        Err(CollaborationError::InvalidTransition)
+    ));
+    assert_eq!(store.collaboration_recover_interrupted().unwrap(), 0);
+    assert_eq!(store.collaboration_get(&run.id).unwrap().unwrap(), review);
+    let next = start(
+        &store,
+        &squad,
+        "after-paused-review",
+        &[input("claude", "one", "first")],
+    );
+    assert_eq!(next.status, "running");
+    let flag: String = store
+        .conn
+        .query_row(
+            "SELECT run_flag FROM collaboration_runs WHERE id=?1",
+            [&run.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(flag.is_empty());
+}
+
+#[test]
+fn pause_blocks_new_steps_keeps_outputs_and_repeats_idempotently() {
+    let (store, squad) = setup();
+    let run = start(
+        &store,
+        &squad,
+        "pause",
+        &[
+            input("claude", "one", "first"),
+            input("codex", "two", "second"),
+        ],
+    );
+    bind(&store, &run, 0);
+    let paused = store
+        .collaboration_pause(&run.id, Some("维护窗口"))
+        .unwrap();
+    assert_eq!(paused.status, "paused");
+    assert_eq!(paused.steps[0].status, "running");
+    assert_eq!(paused.events.last().unwrap().note, "维护窗口");
+    // Repeating pause changes nothing and appends no second event.
+    let repeated = store.collaboration_pause(&run.id, None).unwrap();
+    assert_eq!(repeated, paused);
+    // A paused run must refuse to dispatch the next step.
+    assert!(matches!(
+        store.collaboration_step_start(&run.id, &run.steps[1].id, "conv-late"),
+        Err(CollaborationError::StaleStep)
+    ));
+    let finished = store
+        .collaboration_step_finish(&run.id, &run.steps[0].id, "kept output", None)
+        .unwrap();
+    assert_eq!(finished.status, "paused");
+    assert_eq!(finished.steps[0].output, "kept output");
+    assert_eq!(finished.steps[1].status, "pending");
+    assert_eq!(finished.events.last().unwrap().kind, "paused");
+
+    let resumed = store.collaboration_resume(&run.id).unwrap();
+    assert_eq!(resumed.status, "running");
+    assert_eq!(resumed.steps[0].output, "kept output");
+    let second = bind(&store, &resumed, 1);
+    assert_eq!(second.steps[1].status, "running");
+    // Repeating resume while running is a no-op, not an error.
+    assert_eq!(
+        store.collaboration_resume(&run.id).unwrap().status,
+        "running"
+    );
+}
+
+#[test]
+fn resume_refuses_to_redispatch_a_step_that_is_still_in_flight() {
+    let (store, squad) = setup();
+    let run = start(
+        &store,
+        &squad,
+        "resume-busy",
+        &[input("claude", "one", "first")],
+    );
+    bind(&store, &run, 0);
+    store.collaboration_pause(&run.id, None).unwrap();
+    assert!(matches!(
+        store.collaboration_resume(&run.id),
+        Err(CollaborationError::Busy)
+    ));
+    let unchanged = store.collaboration_get(&run.id).unwrap().unwrap();
+    assert_eq!(unchanged.status, "paused");
+    assert_eq!(unchanged.steps[0].status, "running");
+}
+
+#[test]
+fn cancel_is_terminal_keeps_the_reason_and_rejects_resume_and_pause() {
+    let (store, squad) = setup();
+    let run = start(
+        &store,
+        &squad,
+        "cancel-terminal",
+        &[
+            input("claude", "one", "first"),
+            input("codex", "two", "second"),
+        ],
+    );
+    bind(&store, &run, 0);
+    let finished = store
+        .collaboration_step_finish(&run.id, &run.steps[0].id, "done", None)
+        .unwrap();
+    assert_eq!(finished.status, "running");
+    let cancelled = store
+        .collaboration_cancel_with_reason(&run.id, Some("需求取消"))
+        .unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert!(cancelled.cancel_requested);
+    assert_eq!(cancelled.cancel_reason, "需求取消");
+    assert_eq!(cancelled.steps[0].status, "done");
+    assert_eq!(cancelled.steps[1].status, "skipped");
+    // Repeated cancel is idempotent; resume and pause are refused after termination.
+    assert_eq!(store.collaboration_cancel(&run.id).unwrap(), cancelled);
+    assert!(matches!(
+        store.collaboration_resume(&run.id),
+        Err(CollaborationError::InvalidTransition)
+    ));
+    assert!(matches!(
+        store.collaboration_pause(&run.id, None),
+        Err(CollaborationError::InvalidTransition)
+    ));
+    assert_eq!(
+        store.collaboration_get(&run.id).unwrap().unwrap(),
+        cancelled
+    );
+}
+
+#[test]
+fn pause_and_cancel_are_rejected_once_a_run_is_awaiting_review() {
+    let (store, squad) = setup();
+    let run = start(
+        &store,
+        &squad,
+        "terminal",
+        &[input("claude", "one", "first")],
+    );
+    bind(&store, &run, 0);
+    let review = store
+        .collaboration_step_finish(&run.id, &run.steps[0].id, "final", None)
+        .unwrap();
+    assert_eq!(review.status, "review");
+    assert!(matches!(
+        store.collaboration_pause(&run.id, None),
+        Err(CollaborationError::InvalidTransition)
+    ));
+    assert!(matches!(
+        store.collaboration_cancel(&run.id),
+        Err(CollaborationError::InvalidTransition)
+    ));
+    assert!(matches!(
+        store.collaboration_resume(&run.id),
+        Err(CollaborationError::InvalidTransition)
     ));
 }
 
@@ -590,6 +877,10 @@ fn migration_preserves_legacy_squad_and_collaboration_history_on_reopen() {
         let squad = store.get_squad("legacy").unwrap().unwrap();
         assert_eq!(squad.name, "Legacy team");
         assert_eq!(squad.members, ["claude"]);
+        let project = store.save_project("Legacy", "/legacy/project").unwrap();
+        store
+            .set_squad_project("legacy", &project.id, "/legacy/project")
+            .unwrap();
         assert!(store.collaboration_list(&squad.id, 50).unwrap().is_empty());
         let run = start(&store, &squad.id, "legacy-run", &steps);
         bind(&store, &run, 0);

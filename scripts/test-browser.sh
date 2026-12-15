@@ -22,7 +22,7 @@ ARTIFACTS="$(mktemp -d "${TMPDIR:-/tmp}/agker-browser-gates-XXXXXX")"
 export AGKER_TEST_ARTIFACT_DIR="$ARTIFACTS"
 printf 'Browser gate artifacts: %s\n' "$ARTIFACTS"
 status=0
-for test in panel-resize ui-workbench appearance-ui mobile-ui ui-region-boundaries ui-region-review task-conversation-ui collaboration-ui model-manager-ui ui-accessibility ui-real-gateway task-conversation-real-gateway collaboration-real-gateway model-routing-e2e restart-recovery; do
+for test in readiness-ui panel-resize ui-workbench appearance-ui mobile-ui ui-region-boundaries ui-region-review task-conversation-ui collaboration-ui model-manager-ui ui-accessibility ui-real-gateway task-conversation-real-gateway collaboration-real-gateway model-routing-e2e restart-recovery; do
   printf '\n== %s\n' "$test"
   code=0
   "$NODE" "$ROOT/tests/$test.mjs" || code=$?

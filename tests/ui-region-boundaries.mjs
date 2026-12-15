@@ -97,6 +97,8 @@ try {
   await page.getByRole('button', {name: 'Rust 接口检查', exact: true}).waitFor()
   // Use actual settings controls, not fixture HTML or manually injected root attributes.
   await page.locator('#tab-settings').click()
+  await page.locator('[data-settings-nav="appearance"]').click()
+    await page.locator('#settings-appearance').scrollIntoViewIfNeeded()
   await page.waitForFunction(() => document.querySelector('#settings-feedback')?.textContent === '外观设置已与服务同步')
   for (const width of [1100, 1440, 390]) {
     await page.setViewportSize({width, height: width === 1100 ? 650 : width === 1440 ? 900 : 844})
@@ -147,6 +149,8 @@ try {
   // Real Agent inventory and provider form, all palettes/modes; no installation RPCs.
   for (const mode of ['light', 'dark']) for (const palette of palettes) {
     await page.locator('#tab-settings').click()
+    await page.locator('[data-settings-nav="appearance"]').click()
+    await page.locator('#settings-appearance').scrollIntoViewIfNeeded()
     await save(page, 'mode', mode); await save(page, 'palette', palette)
     await page.locator('#tab-agents').click(); await page.locator('.agent-row').first().waitFor()
     const s = await styles(page), row = s['.agent-row'], table = s['.agent-table-wrap'], heading = s['.agent-table-head']
@@ -179,10 +183,14 @@ try {
     }
     await page.setViewportSize({width: 1100, height: 650})
     await page.locator('#tab-settings').click()
+    await page.locator('[data-settings-nav="appearance"]').click()
+    await page.locator('#settings-appearance').scrollIntoViewIfNeeded()
   }
   // Content-sized grid rows must not overlap at the reported short desktop
   // viewport or when font scaling makes task cards taller than a track.
   await page.locator('#tab-settings').click()
+  await page.locator('[data-settings-nav="appearance"]').click()
+    await page.locator('#settings-appearance').scrollIntoViewIfNeeded()
   await save(page, 'mode', 'light'); await save(page, 'palette', 'terracotta')
   for (const fontScale of [1, 1.3]) {
     await save(page, 'fontScale', fontScale)
@@ -201,6 +209,8 @@ try {
       await screenshot(page, `tasks-${width}-font-${fontScale}`)
     }
     await page.locator('#tab-settings').click()
+    await page.locator('[data-settings-nav="appearance"]').click()
+    await page.locator('#settings-appearance').scrollIntoViewIfNeeded()
   }
   await save(page, 'fontScale', 1)
   // Forced colors may intentionally flatten all surfaces. Preserve real borders,

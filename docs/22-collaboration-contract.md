@@ -34,6 +34,8 @@
 
 状态：running -> review -> done|rejected；任一步失败 -> failed，下游 skipped；取消请求 -> cancelled（当前步成功完成后；若当前步失败则 failed 优先，保留 cancelRequested 和审计，不能用“已停止”掩盖执行失败）；重启时旧 running -> failed，清楚说明无法重新接管原进程。所有写状态带精确 run/step ID 与事务，失效回调不能覆盖终态。用户重新执行生成新 requestId/run，不重用旧尝试。
 
+v2 交付口径补充：本版本不实现 task 运行中取消；squad 仅步间取消，`squads.cancel` 写入的 `cancelRequested` 是持久标记，在当前 step 自然结束后生效（当前步失败则 `failed` 优先），不表示正在执行的 CLI/Agent 子进程已停止；界面与交付说明不得声称真实进程已停。Linux/FPK 仍待验证。完整边界见 [36-v2-delivery-limitations.md](36-v2-delivery-limitations.md)。
+
 ## Store 合同
 
 公共类型 `CollaborationStepInput`（agent/role/instruction）、`CollaborationRun`/Step/Event/Start（Start含 run,duplicate）。方法（实现者如需微调须及时通知 runtime 同伴）：

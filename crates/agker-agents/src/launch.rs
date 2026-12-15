@@ -40,6 +40,8 @@ pub struct AgentCapabilities {
     /// Native id capture + explicit continuation, not a live readiness claim.
     pub native_session_adapter: bool,
     pub third_party_provider_adapter: bool,
+    /// Execution-time approval callback proven to block the adapter. None are verified yet.
+    pub tool_approval_adapter: bool,
     pub protocol: &'static str,
 }
 
@@ -50,6 +52,8 @@ pub fn capabilities(agent: &str) -> AgentCapabilities {
         conversation_adapter: matches!(agent, "claude" | "codex" | "gemini" | "opencode" | "kimi"),
         native_session_adapter: matches!(agent, "claude" | "codex" | "opencode" | "kimi"),
         third_party_provider_adapter: matches!(agent, "claude" | "codex"),
+        // No adapter currently exposes a verified pre-execution approval hook.
+        tool_approval_adapter: false,
         protocol: match agent {
             "claude" => "claude-stream-json",
             "codex" => "codex-exec-json",
@@ -255,6 +259,13 @@ mod tests {
             profile.stdin.as_deref(),
             Some("second prompt\nwith details")
         );
+    }
+
+    #[test]
+    fn no_adapter_claims_a_tool_approval_gate() {
+        for agent in crate::AGENTS {
+            assert!(!capabilities(agent).tool_approval_adapter, "{agent}");
+        }
     }
 
     #[test]

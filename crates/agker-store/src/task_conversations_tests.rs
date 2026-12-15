@@ -231,6 +231,10 @@ fn cross_task_discussion_and_collaboration_binding_is_rejected() {
             .is_err()
     );
     let squad = store.create_squad("team", &["claude"]).unwrap();
+    let project = store.save_project("fixture", "/fixture/task").unwrap();
+    store
+        .set_squad_project(&squad.id, &project.id, "/fixture/task")
+        .unwrap();
     let collaboration = store
         .collaboration_start(
             &squad.id,
@@ -240,6 +244,7 @@ fn cross_task_discussion_and_collaboration_binding_is_rejected() {
                 agent: "claude".into(),
                 role: "one".into(),
                 instruction: "inspect".into(),
+                skill_refs: Vec::new(),
             }],
         )
         .unwrap();

@@ -26,13 +26,14 @@ struct Fixture {
     app: App,
     squad: String,
     _owner: fs::File,
+    project_path: PathBuf,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    async fn new() -> Self {
         let root =
             std::env::temp_dir().join(format!("agker-collaboration-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(root.join("workspaces")).unwrap();
         let owner = conversation_runtime::claim_gateway_home(&root).unwrap();
         let program = root.join("fixture-cli");
         fs::write(&program, format!(r##"#!/bin/sh
@@ -83,8 +84,12 @@ esac
             .create_squad("Fixture squad", &["claude", "kimi"])
             .unwrap()
             .id;
+        let project_path = root.join("workspaces").join("fixture project");
+        fs::create_dir(&project_path).unwrap();
         let app = App {
             port: 0,
+            home: root.clone(),
+            workspace_roots: Vec::new(),
             token: Arc::new(TOKEN.into()),
             public_dir: Arc::new(String::new()),
             store: Arc::new(Mutex::new(store)),
@@ -93,11 +98,26 @@ esac
             commands: agker_agentd::commands::CommandManager::default(),
             turn_fixture: Some(Arc::new(program)),
         };
+        let project = crate::workspace::dispatch(
+            &app,
+            "projects.add",
+            &json!({"token":TOKEN,"confirm":true,"name":"fixture project","path":project_path}),
+        )
+        .await
+        .unwrap();
+        let project_id = project["id"].as_str().unwrap();
+        crate::collaboration_runtime::dispatch(
+            &app,
+            "squads.setProject",
+            &json!({"token":TOKEN,"squadId":squad,"projectId":project_id}),
+        )
+        .unwrap();
         Self {
             root,
             app,
             squad,
             _owner: owner,
+            project_path,
         }
     }
 
@@ -218,7 +238,7 @@ async fn wait_run(client: &mut Client, run_id: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_run_handoff_is_idempotent_and_disconnect_safe() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let (url, server) = f.server().await;
     let (mut client, _) = connect_async(&url).await.unwrap();
     for method in [
@@ -226,6 +246,8 @@ async fn websocket_run_handoff_is_idempotent_and_disconnect_safe() {
         "squads.listRuns",
         "squads.getRun",
         "squads.cancel",
+        "squads.pause",
+        "squads.resume",
         "squads.review",
     ] {
         for token in [None, Some("wrong")] {
@@ -374,7 +396,7 @@ async fn websocket_run_handoff_is_idempotent_and_disconnect_safe() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gateway_persists_failures_and_cancel_waits_for_the_running_cli() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let (url, server) = f.server().await;
     let (mut client, _) = connect_async(&url).await.unwrap();
     let started = result(
@@ -455,8 +477,8 @@ async fn gateway_persists_failures_and_cancel_waits_for_the_running_cli() {
 }
 
 #[tokio::test]
-async fn startup_recovery_fails_interrupted_runs_and_rejects_late_writes() {
-    let f = Fixture::new();
+async fn startup_recovery_marks_unknown_delivery_and_rejects_late_writes() {
+    let f = Fixture::new().await;
     let path = f.root.join("fixture.db");
     let input = f.launch("interrupted", "recover fixture");
     let (run_id, step_id, cid) = {
@@ -509,10 +531,16 @@ async fn startup_recovery_fails_interrupted_runs_and_rejects_late_writes() {
     assert_eq!(duplicate["duplicate"], true);
     let run = &duplicate["run"];
     assert_eq!(run["id"], run_id);
-    assert_eq!(run["status"], "failed");
+    assert_eq!(run["status"], "needs_attention");
     assert_eq!(run["steps"][0]["conversationId"], cid);
-    assert_eq!(run["steps"][1]["status"], "skipped");
-    assert!(run.to_string().contains("could not resume"));
+    assert_eq!(run["steps"][0]["status"], "failed");
+    assert_eq!(run["steps"][1]["status"], "pending");
+    assert!(
+        run["steps"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown")
+    );
     assert_eq!(f.launches(), 0);
     client.close(None).await.unwrap();
     server.abort();
@@ -520,7 +548,7 @@ async fn startup_recovery_fails_interrupted_runs_and_rejects_late_writes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collaboration_ignores_project_rebinding_and_uses_private_per_agent_route() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     f.bind_saved_route();
     f.release();
     let claim = {
@@ -545,6 +573,7 @@ async fn collaboration_ignores_project_rebinding_and_uses_private_per_agent_rout
         claim,
         "Current step role (frozen data):\nProducer".into(),
         f.squad.clone(),
+        Some(f.project_path.to_string_lossy().into_owned()),
     )
     .await
     .unwrap();
@@ -588,7 +617,7 @@ async fn collaboration_ignores_project_rebinding_and_uses_private_per_agent_rout
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_stdout_cannot_write_a_native_session_after_collaboration_exit() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     f.release();
     let (url, server) = f.server().await;
     let (mut client, _) = connect_async(&url).await.unwrap();
@@ -631,6 +660,7 @@ async fn late_stdout_cannot_write_a_native_session_after_collaboration_exit() {
         claim,
         "Current step role (frozen data):\nProducer".into(),
         f.squad.clone(),
+        Some(f.project_path.to_string_lossy().into_owned()),
     )
     .await
     .unwrap();
@@ -640,9 +670,9 @@ async fn late_stdout_cannot_write_a_native_session_after_collaboration_exit() {
     server.abort();
 }
 
-#[test]
-fn handoff_bounds_unicode_context_without_trimming_current_fields() {
-    let f = Fixture::new();
+#[tokio::test]
+async fn handoff_bounds_unicode_context_without_trimming_current_fields() {
+    let f = Fixture::new().await;
     let store = f.app.store.lock().unwrap();
     let mut steps = parse_steps(&f.launch("long", "fixture goal")).unwrap();
     steps.push(steps[1].clone());
@@ -666,4 +696,108 @@ fn handoff_bounds_unicode_context_without_trimming_current_fields() {
     assert!(prompt.contains("completed step 2"));
     assert!(!prompt.contains("omitted"));
     assert!(prompt.len() < goal.len() + 8_192 + HANDOFF_CONTEXT_LIMIT + 1024);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_pause_resume_keeps_the_snapshot_and_cancel_is_terminal() {
+    let f = Fixture::new().await;
+    let (url, server) = f.server().await;
+    let (mut client, _) = connect_async(&url).await.unwrap();
+    // Insert the run without an executor so pause/resume semantics can be observed directly.
+    let run_id = {
+        let store = f.app.store.lock().unwrap();
+        let steps = parse_steps(&f.launch("pause-resume", "fixture goal")).unwrap();
+        store
+            .collaboration_start(&f.squad, "fixture goal", "pause-resume", &steps)
+            .unwrap()
+            .run
+            .id
+    };
+    let paused = result(
+        &mut client,
+        "squads.pause",
+        json!({"runId":run_id,"reason":"维护窗口"}),
+    )
+    .await;
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["steps"][0]["status"], "pending");
+    assert_eq!(
+        paused["events"].as_array().unwrap().last().unwrap()["note"],
+        "维护窗口"
+    );
+    let events = paused["events"].as_array().unwrap().len();
+    let repeated = result(&mut client, "squads.pause", json!({"runId":run_id})).await;
+    assert_eq!(repeated, paused, "repeated pause is idempotent");
+    assert_eq!(repeated["events"].as_array().unwrap().len(), events);
+    assert_eq!(f.launches(), 0, "a paused run must not dispatch a step");
+
+    // Resume attaches exactly one executor and continues from the persisted snapshot.
+    let resumed = result(&mut client, "squads.resume", json!({"runId":run_id})).await;
+    assert_eq!(resumed["status"], "running");
+    assert_eq!(resumed["steps"][0]["status"], "pending");
+    f.wait_for_cli().await;
+    f.release();
+    let finished = wait_run(&mut client, &run_id).await;
+    assert_eq!(finished["status"], "review");
+    assert_eq!(finished["steps"][0]["output"], FIRST_OUTPUT);
+    assert_eq!(f.launches(), 2, "each stage runs exactly once after resume");
+    // A repeated resume on a finished run is refused rather than restarting execution.
+    assert_eq!(
+        rpc(
+            &mut client,
+            "squads.resume",
+            json!({"runId":run_id}),
+            Some(TOKEN)
+        )
+        .await["error"]["code"],
+        -32009
+    );
+
+    // Cancellation records the reason and leaves no path back to running.
+    let terminal_id = {
+        let store = f.app.store.lock().unwrap();
+        let steps = parse_steps(&f.launch("cancel-reason", "fixture goal")).unwrap();
+        store
+            .collaboration_start(&f.squad, "fixture goal", "cancel-reason", &steps)
+            .unwrap()
+            .run
+            .id
+    };
+    let cancelled = result(
+        &mut client,
+        "squads.cancel",
+        json!({"runId":terminal_id,"reason":"需求取消"}),
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["cancelRequested"], true);
+    assert_eq!(cancelled["cancelReason"], "需求取消");
+    assert_eq!(cancelled["steps"][1]["status"], "skipped");
+    assert_eq!(
+        result(&mut client, "squads.cancel", json!({"runId":terminal_id})).await,
+        cancelled,
+        "repeated cancel is idempotent and keeps the first reason"
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            "squads.resume",
+            json!({"runId":terminal_id}),
+            Some(TOKEN)
+        )
+        .await["error"]["code"],
+        -32009
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            "squads.pause",
+            json!({"runId":terminal_id}),
+            Some(TOKEN)
+        )
+        .await["error"]["code"],
+        -32009
+    );
+    client.close(None).await.unwrap();
+    server.abort();
 }

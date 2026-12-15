@@ -41,15 +41,15 @@ function readSettings(result) {
   if (!result?.settings || typeof result.settings !== 'object' || Array.isArray(result.settings)) throw new Error('服务未返回有效设置')
   return normalize(result.settings)
 }
-export function createAppearance(root, rpc, notify) {
+export function createAppearance(root, rpc, notify, {heading = true} = {}) {
   let settings, confirmed = {...DEFAULTS}, revision = 0, loadRevision = 0, queue = Promise.resolve()
-  root.innerHTML = `<div class="page-heading"><h2>设置</h2></div>
-    <div class="settings-body"><section aria-labelledby="appearance-heading">
+  let saveFailed = false
+  const content = `<section aria-labelledby="appearance-heading">
       <div class="appearance-heading"><h3 id="appearance-heading">外观</h3><button id="settings-reset" type="button">恢复默认</button></div>
       <div class="appearance-presets" role="group" aria-label="外观预设"><span aria-hidden="true">预设</span>${PRESETS.map(([label]) => `<button type="button" aria-pressed="false">${label}</button>`).join('')}</div>
       <div class="appearance-status">
         <p id="settings-feedback" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></p>
-        <button id="settings-retry" type="button" hidden>重新读取设置</button>
+        <div class="appearance-status-actions"><button id="settings-retry" type="button" hidden>重试保存</button><button id="settings-reload" class="ghost" type="button">重新读取</button></div>
       </div>
       ${settingRow('palette')}
       <div class="palette-previews" role="group" aria-label="配色预览">${PALETTES.map(([value, label]) => `
@@ -60,12 +60,16 @@ export function createAppearance(root, rpc, notify) {
       ${Object.keys(FIELDS).filter(key => key !== 'palette').map(settingRow).join('')}
     </section><section aria-labelledby="about-heading"><h3 id="about-heading">关于 Agker</h3>
       <dl class="about-list"><div><dt>产品</dt><dd>Agker · Agent 工作台</dd></div>
-      <div><dt>前端修订</dt><dd>2026.12.12 / ui1</dd></div>
+      <div><dt>前端修订</dt><dd>2026.12.14 / v2-ready1</dd></div>
       <div><dt>网关版本</dt><dd id="about-version">当前服务未提供版本字段</dd></div>
       <div><dt>数据目录</dt><dd>由服务端 AGKER_HOME 决定；当前接口未公开绝对路径</dd></div></dl>
-    </section></div>`
+    </section>`
+  root.innerHTML = heading
+    ? `<div class="page-heading"><h2>设置</h2></div><div class="settings-body">${content}</div>`
+    : `<div class="appearance-embedded">${content}</div>`
   const feedback = root.querySelector('#settings-feedback')
   const retry = root.querySelector('#settings-retry')
+  const reload = root.querySelector('#settings-reload')
   const controls = Object.entries(FIELDS).map(([key]) => [key, root.querySelector(`#setting-${key}`)])
   const paletteButtons = [...root.querySelectorAll('.palette-preview')]
   const presetButtons = [...root.querySelectorAll('.appearance-presets button')]
@@ -74,8 +78,9 @@ export function createAppearance(root, rpc, notify) {
     feedback.dataset.state = state
     if (state === 'error') feedback.dataset.error = 'true'
     else delete feedback.dataset.error
-    if (state !== 'error' && document.activeElement === retry) feedback.focus()
-    retry.hidden = state !== 'error'
+    const retrying = state === 'error' && saveFailed
+    if (!retrying && document.activeElement === retry) feedback.focus()
+    retry.hidden = !retrying
   }
   function apply(next) {
     settings = next
@@ -96,13 +101,15 @@ export function createAppearance(root, rpc, notify) {
     presetButtons.forEach((button, index) => button.setAttribute('aria-pressed', String(controls.every(([key]) => PRESETS[index][1][key] === next[key]))))
   }
   function confirm(next) {
-    confirmed = next
-    try { localStorage.setItem(CACHE_KEY, JSON.stringify(next)) } catch {}
+    // Keep the server snapshot independent from the editable draft.
+    confirmed = {...next}
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify(confirmed)) } catch {}
   }
   try { confirmed = normalize(JSON.parse(localStorage.getItem(CACHE_KEY) || 'null')) } catch {}
   apply(confirmed)
 
-  async function load() {
+  async function load({force = false} = {}) {
+    if (saveFailed && !force) return
     const expected = revision
     const request = ++loadRevision
     const current = () => revision === expected && request === loadRevision
@@ -112,34 +119,49 @@ export function createAppearance(root, rpc, notify) {
     try {
       const next = readSettings(await rpc('settings.get', {}))
       if (!current()) return
+      if (saveFailed && !force) return
       confirm(next)
       apply(next)
+      saveFailed = false
       status('外观设置已与服务同步', 'saved')
     } catch (error) {
       if (current()) status(`设置读取失败：${error.message}；当前仅显示本机缓存`, 'error')
     }
   }
   function save(patch) {
+    const explicit = {...patch}
     const version = ++revision
-    apply({...settings, ...patch})
+    Object.assign(settings, patch)
+    apply(settings)
     status('正在保存…', 'pending')
     // Serialize writes so a slow earlier request cannot replace a later server value.
     queue = queue.then(async () => {
       try {
-        confirm(readSettings(await rpc('settings.set', {settings: patch})))
+        // Include every field still different from the last server snapshot.
+        // This also retries fields from a failed earlier write in this queue.
+        const pending = Object.fromEntries(Object.entries(settings).filter(([key, value]) => value !== confirmed[key]))
+        // A caller's explicit patch is authoritative even when its value already
+        // matches the confirmed snapshot (for example fontScale: 1).
+        Object.assign(pending, explicit)
+        const next = readSettings(await rpc('settings.set', {settings: pending}))
+        confirm(next)
         if (version !== revision) return
-        apply(confirmed)
+        saveFailed = false
+        apply(next)
         status('已保存到此设备', 'saved')
       } catch (error) {
+        saveFailed = true
+        // Keep the draft already applied. The server value stays in `confirmed`
+        // only as the comparison/rollback source; it is not pushed over the draft.
         if (version === revision) {
-          apply(confirmed)
-          status(`保存失败：${error.message}；已恢复上次设置`, 'error')
+          status(`保存失败：${error.message}；草稿已保留。可重试保存，或重新读取服务端设置。`, 'error')
         }
         notify?.(`外观保存失败：${error.message}`)
       }
     })
   }
-  retry.addEventListener('click', load)
+  retry.addEventListener('click', () => save({...settings}))
+  reload.addEventListener('click', () => load({force: true}))
   for (const [key, select] of controls) select.addEventListener('change', () => {
     const value = key === 'fontScale' ? Number(select.value) : select.value
     save({[key]: normalize({[key]: value})[key]})

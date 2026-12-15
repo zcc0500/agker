@@ -164,7 +164,7 @@ try {
 
   // The UI sends limit:100; the server must bound it rather than fail or list everything.
   for (let index = 0; index < 55; index += 1) {
-    const created = await ok('conversations.create', { title: `bulk ${index}` });
+    const created = await ok('conversations.create', { title: `bulk ${index}`, agent: 'claude' });
     await ok('messages.append', { conversationId: created.id, role: 'user', text: 'bulkneedle' });
   }
   const bounded = (await ok('conversations.search', { query: 'bulkneedle', limit: 100 })).results;
