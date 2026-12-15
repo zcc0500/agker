@@ -15,7 +15,7 @@ printf '== glibc: %s\n' "$(ldd --version | sed -n '1p')"
 
 apt-get update
 apt-get install -y --no-install-recommends build-essential pkg-config patchelf xz-utils \
-  curl ca-certificates python3
+  curl ca-certificates python3 libssl-dev
 
 if ! command -v rustup >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf \
