@@ -1,6 +1,6 @@
-/** 前后端共享的 WS 协议帧定义（基座版本，只含握手与心跳）。 */
+/** 前后端共享的 RPC 与事件通道协议。 */
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export interface ServerReadyFrame {
   type: 'server.ready';
@@ -21,21 +21,31 @@ export interface ErrorFrame {
   payload: { code: string; message: string; hint?: string };
 }
 
-/** 基座自检用：把客户端帧原样回显，方便排查代理/反代是否改动帧。 */
-export interface EchoFrame {
-  type: 'echo';
+export interface EventFrame {
+  type: 'event';
+  protocol: number;
+  seq: number;
+  at: string;
+  name: string;
+  aggregate: { kind: string; id: string };
+  aggregateSeq: number;
+  epoch: number;
+  topic: string;
   payload: unknown;
 }
 
-export type ServerFrame = ServerReadyFrame | PongFrame | ErrorFrame | EchoFrame;
+export type ServerFrame = ServerReadyFrame | PongFrame | ErrorFrame | EventFrame | {
+  type: 'resync-required'; protocol: number; reason: 'window-exceeded'; snapshot: 'settings.get';
+};
 
-export type ClientFrame = { type: 'ping' } | { type: 'echo'; payload?: unknown };
+export type ClientFrame = { type: 'ping' } | { type: 'hello'; protocol: number; since?: number; topics?: string[] };
 
-/** 未知帧一律回 error 帧，不静默忽略（fail-closed 的可见化）。 */
+/** 未知帧或不合规游标一律拒绝，避免客户端误以为订阅成功。 */
 export function isClientFrame(value: unknown): value is ClientFrame {
-  if (typeof value !== 'object' || value === null) {
-    return false;
-  }
-  const type = (value as { type?: unknown }).type;
-  return type === 'ping' || type === 'echo';
+  if (typeof value !== 'object' || value === null) return false;
+  const frame = value as { type?: unknown; protocol?: unknown; since?: unknown; topics?: unknown };
+  if (frame.type === 'ping') return true;
+  return frame.type === 'hello' && frame.protocol === PROTOCOL_VERSION &&
+    (frame.since === undefined || (Number.isSafeInteger(frame.since) && Number(frame.since) >= 0)) &&
+    (frame.topics === undefined || (Array.isArray(frame.topics) && frame.topics.every((topic) => typeof topic === 'string')));
 }

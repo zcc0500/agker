@@ -93,17 +93,24 @@ try {
     if (idempotent.applied.length !== 0) throw new Error(`applied=${JSON.stringify(idempotent.applied)}`);
   });
 
+  db.prepare("INSERT INTO app_meta (key,value,updated_at) VALUES ('smoke_sentinel','preserve-me',?)").run(new Date().toISOString());
   const rolled = migrations.rollback(db);
-  check('迁移：可回滚且真的删表', () => {
-    const row = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='app_meta'").get();
-    if (rolled.rolledBack.length !== 1 || row !== undefined) {
-      throw new Error(`rolledBack=${JSON.stringify(rolled.rolledBack)}，app_meta 仍存在=${row !== undefined}`);
+  check('迁移：回滚最新版仅移除其对象并保留历史数据', () => {
+    const settingsTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='settings'").get();
+    const appMetaTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='app_meta'").get();
+    const sentinel = db.prepare("SELECT value FROM app_meta WHERE key='smoke_sentinel'").get();
+    const userVersion = db.pragmas().userVersion;
+    if (rolled.rolledBack.length !== 1 || rolled.rolledBack[0] !== '002_settings' || settingsTable !== undefined || appMetaTable === undefined || sentinel?.value !== 'preserve-me' || userVersion !== 1) {
+      throw new Error(`rolledBack=${JSON.stringify(rolled.rolledBack)}, settings仍存在=${settingsTable !== undefined}, app_meta存在=${appMetaTable !== undefined}, sentinel=${JSON.stringify(sentinel)}, user_version=${userVersion}`);
     }
   });
 
   const again = migrations.migrate(db);
-  check('迁移：回滚后可再次前进', () => {
-    if (again.applied.length !== 1) throw new Error(`applied=${JSON.stringify(again.applied)}`);
+  check('迁移：回滚后可再次前进且保留历史数据', () => {
+    const sentinel = db.prepare("SELECT value FROM app_meta WHERE key='smoke_sentinel'").get();
+    if (again.applied.length !== 1 || again.applied[0] !== '002_settings' || db.pragmas().userVersion !== migrations.MIGRATIONS.length || sentinel?.value !== 'preserve-me') {
+      throw new Error(`applied=${JSON.stringify(again.applied)}, user_version=${db.pragmas().userVersion}, sentinel=${JSON.stringify(sentinel)}`);
+    }
   });
 } finally {
   db.close();

@@ -10,16 +10,21 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 import { PROTOCOL_VERSION, isClientFrame, type ServerFrame } from '../../shared/protocol.js';
 import type { Logger } from '../log.js';
+import type { AgkerDatabase } from '../db/database.js';
+import type { EventRecord } from '../rpc.js';
 
 export interface EventHubOptions {
   version: string;
   startedAt: string;
   heartbeatMs?: number;
   logger?: Logger;
+  db: AgkerDatabase;
+  eventWindow?: number;
 }
 
 interface TrackedSocket extends WebSocket {
   isAlive?: boolean;
+  sessionId?: string;
 }
 
 export class EventHub {
@@ -29,11 +34,15 @@ export class EventHub {
   readonly #version: string;
   readonly #startedAt: string;
   readonly #logger: Logger | undefined;
+  readonly #db: AgkerDatabase;
+  readonly #window: number;
 
   constructor(options: EventHubOptions) {
     this.#version = options.version;
     this.#startedAt = options.startedAt;
     this.#logger = options.logger;
+    this.#db = options.db;
+    this.#window = options.eventWindow ?? 20_000;
     this.#wss = new WebSocketServer({ noServer: true, clientTracking: false });
     this.#wss.on('connection', (socket) => this.#onConnection(socket as TrackedSocket));
     const heartbeatMs = options.heartbeatMs ?? 25000;
@@ -46,10 +55,22 @@ export class EventHub {
   }
 
   /** HTTP upgrade 入口：鉴权由调用方在 upgrade 事件里完成。 */
-  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, sessionId: string): void {
     this.#wss.handleUpgrade(req, socket, head, (ws) => {
+      (ws as TrackedSocket & { sessionId?: string }).sessionId = sessionId;
       this.#wss.emit('connection', ws, req);
     });
+  }
+
+  broadcastEvents(events: EventRecord[]): number {
+    let count = 0;
+    for (const event of events) {
+      count += this.broadcast({ type: 'event', protocol: PROTOCOL_VERSION, seq: event.seq, at: event.at, name: event.name,
+        aggregate: { kind: event.aggregateKind, id: event.aggregateId }, aggregateSeq: event.aggregateSeq, epoch: event.epoch,
+        topic: event.topic, payload: event.payload });
+    }
+    this.#prune();
+    return count;
   }
 
   broadcast(frame: ServerFrame): number {
@@ -113,11 +134,31 @@ export class EventHub {
         );
         return;
       }
+      if (socket.sessionId !== 'loopback' && this.#db.prepare('SELECT 1 FROM sessions WHERE id=? AND revoked_at IS NULL').get(socket.sessionId ?? '') === undefined) {
+        socket.send(JSON.stringify({ type: 'error', payload: { code: 'AGKER_AUTH_REQUIRED', message: '设备会话已失效，请重新登录' } } satisfies ServerFrame));
+        socket.close(1008, 'session revoked');
+        return;
+      }
       if (parsed.type === 'ping') {
         socket.send(JSON.stringify({ type: 'pong', payload: { at: new Date().toISOString() } } satisfies ServerFrame));
         return;
       }
-      socket.send(JSON.stringify({ type: 'echo', payload: parsed.payload ?? null } satisfies ServerFrame));
+      if (parsed.type === 'hello') {
+        const earliest = Number((this.#db.prepare('SELECT MIN(seq) AS n FROM events').get() as { n: number | null }).n ?? 0);
+        const latest = Number((this.#db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM events').get() as { n: number }).n);
+        const since = parsed.since ?? 0;
+        if (earliest > 0 && since < earliest - 1) {
+          socket.send(JSON.stringify({ type: 'resync-required', protocol: PROTOCOL_VERSION, reason: 'window-exceeded', snapshot: 'settings.get' } satisfies ServerFrame));
+          return;
+        }
+        const topicSet = new Set(parsed.topics ?? []);
+        const rows = this.#db.prepare('SELECT seq,created_at,name,aggregate_kind,aggregate_id,aggregate_seq,epoch,topic,payload_json FROM events WHERE seq>? ORDER BY seq LIMIT ?').all(since, this.#window) as Array<Record<string, unknown>>;
+        for (const row of rows) {
+          if (topicSet.size > 0 && !topicSet.has(String(row.topic))) continue;
+          socket.send(JSON.stringify({ type: 'event', protocol: PROTOCOL_VERSION, seq: Number(row.seq), at: String(row.created_at), name: String(row.name), aggregate: {kind:String(row.aggregate_kind),id:String(row.aggregate_id)}, aggregateSeq:Number(row.aggregate_seq), epoch:Number(row.epoch), topic:String(row.topic), payload:JSON.parse(String(row.payload_json)) }));
+        }
+        if (rows.length === this.#window && Number(rows[rows.length-1]?.seq) < latest) socket.send(JSON.stringify({ type:'error', payload:{code:'WS_RESYNC_REQUIRED',message:'事件补齐窗口已满，请使用最新游标重新同步'} } satisfies ServerFrame));
+      }
     });
 
     const ready: ServerFrame = {
@@ -126,6 +167,12 @@ export class EventHub {
     };
     socket.send(JSON.stringify(ready));
     this.#logger?.debug('ws.connected', { clients: this.#clients.size });
+  }
+
+  #prune(): void {
+    this.#db.prepare('DELETE FROM events WHERE seq NOT IN (SELECT seq FROM events ORDER BY seq DESC LIMIT ?)').run(this.#window);
+    this.#db.prepare("DELETE FROM events WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')").run();
+    this.#db.prepare("DELETE FROM mutation_receipts WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')").run();
   }
 
   #sweep(): void {

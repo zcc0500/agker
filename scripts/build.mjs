@@ -6,7 +6,7 @@
  *  - .sql 迁移文件以文本内联，产物不依赖源码目录结构（FPK 里没有 src/）。
  */
 import { mkdir, readFile, readdir, rm, stat } from 'node:fs/promises';
-import { builtinModules } from 'node:module';
+import { isBuiltin } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -38,16 +38,11 @@ await build({
 });
 
 const bundleText = await readFile(outFile, 'utf8');
-// 允许：Node 内建模块（带或不带 node: 前缀）、ws 的两个可选加速模块。
-const allowedRuntimeRequires = new Set([
-  ...builtinModules,
-  ...builtinModules.map((name) => `node:${name}`),
-  'bufferutil',
-  'utf-8-validate',
-]);
+// Node 22 的 builtinModules 漏列必须带 node: 前缀的 node:sqlite；按完整模块名判定。
+const optionalRuntimeRequires = new Set(['bufferutil', 'utf-8-validate']);
 const runtimeRequires = [...bundleText.matchAll(/require\("([^"]+)"\)/g)]
   .map((match) => match[1])
-  .filter((name) => !allowedRuntimeRequires.has(name.split('/')[0] ?? name))
+  .filter((name) => !isBuiltin(name) && !optionalRuntimeRequires.has(name))
   .filter((name, index, all) => all.indexOf(name) === index)
   .sort();
 if (runtimeRequires.length > 0) {

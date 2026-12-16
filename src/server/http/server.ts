@@ -18,10 +18,12 @@ import { PROTOCOL_VERSION } from '../../shared/protocol.js';
 import type { ServerConfig } from '../config.js';
 import type { AgkerDatabase } from '../db/database.js';
 import { MIGRATIONS } from '../db/migrations.js';
-import { ACCESS_TOKEN_HEADER, authorizeRequest } from './guard.js';
+import { authorizeRequest } from './guard.js';
 import { replyText, serveStaticFile } from './static.js';
 import type { Logger } from '../log.js';
 import { EventHub } from '../ws/hub.js';
+import { createRpcService } from '../rpc.js';
+import { isLoopbackAddress } from './guard.js';
 
 export interface ServerDeps {
   config: ServerConfig;
@@ -44,7 +46,8 @@ export async function startServer(deps: ServerDeps): Promise<AgkerServer> {
   const now = deps.now ?? (() => new Date());
   const startedAt = now().toISOString();
   const accessToken = deps.accessToken ?? null;
-  const hub = new EventHub({ version: config.version, startedAt, logger });
+  const hub = new EventHub({ version: config.version, startedAt, logger, db });
+  const rpc = createRpcService({ db, host: config.host, startedAt, version: config.version, onEvents: (events) => hub.broadcastEvents(events) });
   const log = logger.child({ mod: 'http' });
 
   const server = createServer((req, res) => {
@@ -64,18 +67,31 @@ export async function startServer(deps: ServerDeps): Promise<AgkerServer> {
       socket.destroy();
       return;
     }
-    const decision = authorizeRequest({
-      remoteAddress: req.socket.remoteAddress,
-      headers: req.headers,
-      accessToken,
-    });
-    if (!decision.allowed) {
-      log.warn('ws.denied', { reason: decision.reason, remote: req.socket.remoteAddress ?? null });
+    const origin = req.headers.origin;
+    let sameOrigin = false;
+    if (typeof origin === 'string') {
+      try {
+        const parsed = new URL(origin);
+        sameOrigin = parsed.host.toLowerCase() === (req.headers.host ?? '').toLowerCase() && (parsed.protocol === 'http:' || parsed.protocol === 'https:');
+      } catch { /* malformed Origin is rejected below */ }
+    }
+    if (origin !== undefined && !sameOrigin) {
+      log.warn('ws.denied', { remote: req.socket.remoteAddress ?? null, reason: 'origin' });
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const session = rpc.sessionFrom(req);
+    const authenticated = rpc.hasPassword()
+      ? session !== null
+      : isLoopbackAddress(req.socket.remoteAddress) && (accessToken === null || accessToken === '');
+    if (!authenticated) {
+      log.warn('ws.denied', { remote: req.socket.remoteAddress ?? null });
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
-    hub.handleUpgrade(req, socket, head);
+    hub.handleUpgrade(req, socket, head, session?.id ?? 'loopback');
   });
 
   await listen(server, config, log);
@@ -121,17 +137,34 @@ export async function startServer(deps: ServerDeps): Promise<AgkerServer> {
       return;
     }
 
-    const decision = authorizeRequest({ remoteAddress: req.socket.remoteAddress, headers: req.headers, accessToken });
-    if (!decision.allowed) {
-      log.warn('http.denied', { path: url.pathname, reason: decision.reason, remote: req.socket.remoteAddress ?? null });
+    if (url.pathname === '/api/rpc' && method === 'POST') {
+      const contentType = req.headers['content-type'] ?? '';
+      if (!contentType.toLowerCase().startsWith('application/json')) {
+        sendJson(res, 415, { error: { code: 'AGKER_HTTP_BAD_REQUEST', message: '请求必须是 JSON', hint: '设置 Content-Type: application/json 后重试。' } });
+        return;
+      }
+      let body: unknown;
+      try { body = await readJson(req); }
+      catch (error) {
+        const normalized = error instanceof AgkerError ? error : new AgkerError('AGKER_HTTP_BAD_REQUEST', '请求体无法读取', { hint: '检查 JSON 格式后重试。' });
+        sendJson(res, normalized.status, { error: normalized.toJSON() });
+        return;
+      }
+      await rpc.handle(req, res, body);
+      return;
+    }
+
+    const session = rpc.sessionFrom(req);
+    const localUnauthenticated = !rpc.hasPassword() && accessToken === null && isLoopbackAddress(req.socket.remoteAddress);
+    const legacyTokenAllowed = accessToken !== null && authorizeRequest({ remoteAddress: req.socket.remoteAddress, headers: req.headers, accessToken }).allowed;
+    const publicDocument = method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html' || (config.publicDir !== null && url.pathname.startsWith('/assets/')));
+    if (!localUnauthenticated && session === null && !legacyTokenAllowed && !publicDocument) {
+      log.warn('http.denied', { path: url.pathname, remote: req.socket.remoteAddress ?? null });
       sendJson(res, 401, {
         error: {
-          code: 'AGKER_HTTP_UNAUTHORIZED',
-          message: '未授权访问',
-          hint:
-            decision.reason === 'token-missing' || decision.reason === 'token-mismatch'
-              ? `请求需携带 ${ACCESS_TOKEN_HEADER} 头（当前实例已配置访问口令）。`
-              : '当前实例只允许回环访问；请在 NAS 本机打开，或先在设置里配置访问口令。',
+          code: 'AGKER_AUTH_REQUIRED',
+          message: '请先登录此设备',
+          hint: rpc.hasPassword() ? '使用访问口令登录后重试。' : '未设置访问口令时仅允许本机访问。',
         },
       });
       return;
@@ -244,6 +277,19 @@ function placeholderPage(): string {
   <p>服务端骨架已启动，前端资源尚未接入。看到这一页说明 HTTP、数据库迁移与静态托管链路都通了。</p>
   <p>诊断：<code>GET /health</code>；元信息：<code>GET /api/meta</code>；事件通道：<code>WS /ws</code>。</p>
 </main></body></html>`;
+}
+
+async function readJson(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.length;
+    if (size > 1024 * 1024) throw new AgkerError('AGKER_HTTP_BAD_REQUEST', '请求体超过 1 MiB', { hint: '缩小请求内容后重试。' });
+    chunks.push(buffer);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown; }
+  catch { throw new AgkerError('AGKER_HTTP_BAD_REQUEST', '请求体不是合法 JSON', { hint: '检查 JSON 格式后重试。' }); }
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {

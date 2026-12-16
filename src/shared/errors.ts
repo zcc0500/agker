@@ -16,6 +16,13 @@ export type AgkerErrorCode =
   | 'AGKER_HTTP_UNAUTHORIZED'
   | 'AGKER_HTTP_NOT_FOUND'
   | 'AGKER_HTTP_INTERNAL'
+  | 'AGKER_PROTOCOL_MISMATCH'
+  | 'AGKER_AUTH_REQUIRED'
+  | 'AGKER_AUTH_FORBIDDEN'
+  | 'AGKER_CSRF_REJECTED'
+  | 'AGKER_IDEMPOTENCY_CONFLICT'
+  | 'AGKER_STATE_CONFLICT'
+  | 'AGKER_LOG_WINDOW_EXCEEDED'
   | 'AGKER_INTERNAL';
 
 export interface AgkerErrorOptions {
@@ -52,8 +59,16 @@ function defaultStatus(code: AgkerErrorCode): number {
     case 'AGKER_HTTP_NOT_FOUND':
       return 404;
     case 'AGKER_HTTP_UNAUTHORIZED':
+    case 'AGKER_AUTH_REQUIRED':
       return 401;
+    case 'AGKER_AUTH_FORBIDDEN':
+      return 403;
+    case 'AGKER_IDEMPOTENCY_CONFLICT':
+    case 'AGKER_STATE_CONFLICT':
+      return 409;
     case 'AGKER_HTTP_BAD_REQUEST':
+    case 'AGKER_PROTOCOL_MISMATCH':
+    case 'AGKER_CSRF_REJECTED':
     case 'AGKER_PATH_INVALID':
     case 'AGKER_PATH_ESCAPE':
       return 400;
@@ -64,6 +79,7 @@ function defaultStatus(code: AgkerErrorCode): number {
     case 'AGKER_DB_MIGRATION_FAILED':
     case 'AGKER_HTTP_INTERNAL':
     case 'AGKER_INTERNAL':
+    case 'AGKER_LOG_WINDOW_EXCEEDED':
       return 500;
   }
 }

@@ -19,6 +19,8 @@ interface Harness {
   base: string;
   lines: string[];
   dir: string;
+  db: ReturnType<typeof openDatabase>;
+  restart(): Promise<{ server: AgkerServer; base: string; db: ReturnType<typeof openDatabase> }>;
 }
 
 interface HarnessOptions {
@@ -56,12 +58,22 @@ async function withServer(options: HarnessOptions, fn: (harness: Harness) => Pro
   const db = openDatabase({ file: config.dbFile });
   migrate(db);
   const logger = createLogger({ level: 'debug', logDir: null, sink: (line) => logLines.push(line) });
-  const server = await startServer({ config, logger, db, accessToken: options.accessToken ?? null });
+  const start = async (connection = openDatabase({ file: config.dbFile })) => {
+    migrate(connection);
+    const instance = await startServer({ config, logger, db: connection, accessToken: options.accessToken ?? null });
+    return { server: instance, base: instance.url, db: connection };
+  };
+  let current = await start(db);
   try {
-    await fn({ server, config, base: server.url, lines: logLines, dir });
+    await fn({ ...current, config, lines: logLines, dir, restart: async () => {
+      await current.server.close();
+      current.db.close();
+      current = await start();
+      return current;
+    } });
   } finally {
-    await server.close();
-    db.close();
+    await current.server.close();
+    current.db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -74,13 +86,89 @@ test('GET /health：开放、真实反映数据库与迁移状态', async () => 
     assert.equal(body['status'], 'ok');
     assert.equal(body['name'], 'agker');
     assert.equal(body['version'], AGKER_VERSION);
-    assert.equal(body['protocol'], 1);
+    assert.equal(body['protocol'], 2);
     assert.equal(body['db'].journalMode, 'wal');
     assert.equal(body['db'].foreignKeys, true);
-    assert.equal(body['db'].schema.current, 1, '启动时应已完成迁移');
+    assert.equal(body['db'].schema.current, 2, '启动时应已完成迁移');
     assert.equal(body['db'].schema.pending, 0);
     assert.equal(body['staticAssets'], 'builtin-placeholder');
     assert.ok(typeof body['uptimeMs'] === 'number');
+  });
+});
+
+test('M1 RPC：首启设口令、登录、设置保存回读、幂等冲突与 CSRF 拒绝', async () => {
+  await withServer({ publicDir: 'none' }, async ({ base, db, lines, restart }) => {
+    const call = async (method: string, params: Record<string, unknown> = {}, extra: Record<string, unknown> = {}, headers: Record<string,string> = {}) => {
+      const response = await fetch(`${base}/api/rpc`, { method: 'POST', headers: { 'content-type': 'application/json', host: new URL(base).host, ...headers }, body: JSON.stringify({id: crypto.randomUUID(), protocol: 2, method, params, ...extra}) });
+      return {response, body: await response.json() as Record<string, any>};
+    };
+    const hello = await call('system.hello');
+    assert.equal(hello.body.result.firstRun, true);
+    const status = await call('auth.status');
+    assert.equal(status.body.result.passwordConfigured, false);
+    const passwordSet = await call('auth.password.set', {password:'long-test-password'}, {idempotencyKey:'first-password-setup'}, {origin:new URL(base).origin});
+    assert.equal(passwordSet.body.ok, true);
+    assert.equal(passwordSet.body.result.passwordConfigured, true);
+    const helloAfterSetup=await call('system.hello');
+    assert.equal(helloAfterSetup.body.result.firstRun,false,'设定口令后首启标记应持久更新');
+    const denied = await call('settings.get');
+    assert.equal(denied.body.error.code, 'AGKER_AUTH_REQUIRED');
+    const login = await call('auth.login', {password:'long-test-password', deviceLabel:'test device'}, {idempotencyKey:'first-login-key'}, {origin:new URL(base).origin});
+    assert.equal(login.body.ok, true);
+    const cookie = login.response.headers.get('set-cookie') ?? '';
+    assert.match(cookie,/HttpOnly/); assert.match(cookie,/SameSite=Strict/);
+    const token = /agker_session=([^;]+)/.exec(cookie)?.[1]; assert.ok(token);
+    const csrf = login.body.result.csrfToken as string;
+    const sessionHeaders={cookie:`agker_session=${token}`,origin:new URL(base).origin,'x-agker-csrf':csrf};
+    const saved=await call('settings.set',{values:{'appearance.theme':'dark'},expectedRevision:{'appearance.theme':0}},{idempotencyKey:'save-theme-key'},sessionHeaders);
+    assert.equal(saved.body.ok,true);
+    assert.ok(saved.body.result?.items, JSON.stringify(saved.body));
+    assert.equal(saved.body.result.items['appearance.theme'].value,'dark');
+    assert.equal(saved.body.result.items['appearance.theme'].revision,1);
+    const replay=await call('settings.set',{values:{'appearance.theme':'dark'},expectedRevision:{'appearance.theme':0}},{idempotencyKey:'save-theme-key'},sessionHeaders);
+    assert.equal(replay.body.ok,true);
+    const conflict=await call('settings.set',{values:{'appearance.theme':'light'},expectedRevision:{'appearance.theme':1}},{idempotencyKey:'save-theme-key'},sessionHeaders);
+    assert.equal(conflict.body.error.code,'AGKER_IDEMPOTENCY_CONFLICT');
+    const reread=await call('settings.get',{}, {},{cookie:`agker_session=${token}`});
+    assert.equal(reread.body.result?.items?.['appearance.theme']?.value,'dark',JSON.stringify(reread.body));
+    const marker='secret-never-return-this-7f9d';
+    const secretAttempt=await call('settings.set',{values:{'provider.apiKey':marker}},{idempotencyKey:'secret-probe-key'},sessionHeaders);
+    assert.equal(secretAttempt.body.ok,false);
+    assert.doesNotMatch(JSON.stringify(secretAttempt.body),new RegExp(marker));
+    assert.doesNotMatch(JSON.stringify((await call('settings.get',{}, {},{cookie:`agker_session=${token}`})).body),new RegExp(marker));
+    assert.doesNotMatch(JSON.stringify(db.prepare('SELECT action,detail_json FROM audit_log').all()),new RegExp(marker));
+    assert.doesNotMatch(JSON.stringify(db.prepare('SELECT payload_json FROM events').all()),new RegExp(marker));
+    assert.doesNotMatch(lines.join('\n'),new RegExp(marker));
+    const missingCsrf=await call('settings.set',{values:{'appearance.theme':'light'}},{idempotencyKey:'missing-csrf-key'},{cookie:`agker_session=${token}`,origin:new URL(base).origin});
+    assert.equal(missingCsrf.body.error.code,'AGKER_CSRF_REJECTED');
+    const csrfFailure=await call('settings.set',{values:{'appearance.theme':'light'}},{idempotencyKey:'csrf-rejected-key'},{cookie:`agker_session=${token}`,'x-agker-csrf':csrf,origin:'https://evil.invalid'});
+    assert.equal(csrfFailure.body.error.code,'AGKER_CSRF_REJECTED');
+    const a=call('settings.set',{values:{'appearance.fontSize':'large'},expectedRevision:{'appearance.fontSize':0}},{idempotencyKey:'concurrent-font-a'},sessionHeaders);
+    const b=call('settings.set',{values:{'appearance.fontSize':'small'},expectedRevision:{'appearance.fontSize':0}},{idempotencyKey:'concurrent-font-b'},sessionHeaders);
+    const [ra,rb]=await Promise.all([a,b]);
+    assert.equal([ra.body.ok,rb.body.ok].filter(Boolean).length,1,`同一 revision 的并发写只能有一个成功：${JSON.stringify([ra.body,rb.body])}`);
+    assert.equal([ra.body,rb.body].filter((item)=>item.error?.code==='AGKER_STATE_CONFLICT').length,1);
+
+    const badProtocol=await fetch(`${base}/api/rpc`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id:'bad',protocol:1,method:'system.hello',params:{}})});
+    const badProtocolBody=await badProtocol.json() as Record<string,any>;
+    assert.equal(badProtocolBody.error.code,'AGKER_PROTOCOL_MISMATCH');
+    const revoke=await call('auth.sessions.revoke',{sessionId:(login.body.result as Record<string,string>).sessionId},{idempotencyKey:'revoke-session-key'},sessionHeaders);
+    assert.equal(revoke.body.ok,true);
+    const expired=await call('settings.get',{}, {},{cookie:`agker_session=${token}`});
+    assert.equal(expired.body.error.code,'AGKER_AUTH_REQUIRED');
+    const restarted = await restart();
+    const afterRestart = await fetch(`${restarted.base}/api/rpc`, { method:'POST', headers:{'content-type':'application/json',cookie:`agker_session=${token}`}, body:JSON.stringify({id:crypto.randomUUID(),protocol:2,method:'settings.get',params:{}}) });
+    const afterRestartBody = await afterRestart.json() as Record<string,any>;
+    assert.equal(afterRestartBody.error.code,'AGKER_AUTH_REQUIRED','已撤销会话在真实服务重启后不得复活');
+    const freshLogin = await fetch(`${restarted.base}/api/rpc`,{method:'POST',headers:{'content-type':'application/json',origin:new URL(restarted.base).origin},body:JSON.stringify({id:crypto.randomUUID(),protocol:2,method:'auth.login',params:{password:'long-test-password',deviceLabel:'restart check'},idempotencyKey:'restart-login-key'})});
+    const freshLoginBody=await freshLogin.json() as Record<string,any>;
+    assert.equal(freshLoginBody.ok,true);
+    const freshCookie=/agker_session=([^;]+)/.exec(freshLogin.headers.get('set-cookie') ?? '')?.[1];
+    assert.ok(freshCookie);
+    const persisted=await fetch(`${restarted.base}/api/rpc`,{method:'POST',headers:{'content-type':'application/json',cookie:`agker_session=${freshCookie}`},body:JSON.stringify({id:crypto.randomUUID(),protocol:2,method:'settings.get',params:{}})});
+    const persistedBody=await persisted.json() as Record<string,any>;
+    assert.equal(persistedBody.result.items['appearance.theme'].value,'dark','同一临时数据目录重启后设置应仍可读');
+    assert.equal(persistedBody.result.items['appearance.theme'].revision,1);
   });
 });
 
@@ -88,7 +176,7 @@ test('GET /api/meta：首页标记与版本', async () => {
   await withServer({ publicDir: 'none' }, async ({ base }) => {
     const body = (await (await fetch(`${base}/api/meta`)).json()) as Record<string, unknown>;
     assert.equal(body['name'], 'agker');
-    assert.equal(body['protocol'], 1);
+    assert.equal(body['protocol'], 2);
     assert.equal(body['firstRun'], true, 'app_meta 没有 first_run_completed 时应引导首启');
     assert.equal(body['packaged'], false);
   });
@@ -162,14 +250,14 @@ test('未知路径与非法方法返回明确错误', async () => {
   });
 });
 
-test('配置了 AGKER_ACCESS_TOKEN：/health 开放，其余要求 token', async () => {
+test('兼容环境访问 token：/health 开放，其余静态资源与 API 按 token 守卫', async () => {
   await withServer({ publicDir: 'none', accessToken: 'top-secret' }, async ({ base }) => {
     assert.equal((await fetch(`${base}/health`)).status, 200);
 
     const denied = await fetch(`${base}/api/meta`);
     assert.equal(denied.status, 401);
     const body = (await denied.json()) as Record<string, any>;
-    assert.equal(body['error'].code, 'AGKER_HTTP_UNAUTHORIZED');
+    assert.equal(body['error'].code, 'AGKER_AUTH_REQUIRED');
 
     const allowed = await fetch(`${base}/api/meta`, { headers: { 'x-agker-token': 'top-secret' } });
     assert.equal(allowed.status, 200);
@@ -222,14 +310,14 @@ test('WS /ws：握手推送 server.ready，ping → pong，未知帧可见地报
       });
 
       const ready = await waitFor((frame) => frame['type'] === 'server.ready');
-      assert.equal(ready['payload'].protocol, 1);
+      assert.equal(ready['payload'].protocol, 2);
       assert.equal(ready['payload'].version, AGKER_VERSION);
 
       socket.send(JSON.stringify({ type: 'ping' }));
       const pong = await waitFor((frame) => frame['type'] === 'pong');
       assert.ok(typeof pong['payload'].at === 'string');
 
-      socket.send(JSON.stringify({ type: 'subscribe', topic: 'nope' }));
+      socket.send(JSON.stringify({ type: 'echo', payload: { marker: 'must-not-echo' } }));
       const error = await waitFor((frame) => frame['type'] === 'error');
       assert.equal(error['payload'].code, 'WS_UNKNOWN_FRAME', '未知帧不能被静默忽略');
     } finally {
@@ -238,9 +326,26 @@ test('WS /ws：握手推送 server.ready，ping → pong，未知帧可见地报
   });
 });
 
-test('WS /ws：配置口令后无 token 的连接被拒（401）', async () => {
-  await withServer({ publicDir: 'none', accessToken: 'token-required-here' }, async ({ base }) => {
-    const socket = new WebSocket(`${base.replace('http://', 'ws://')}/ws`);
+test('WS /ws：拒绝未认证连接与非同源握手', async () => {
+  await withServer({ publicDir: 'none' }, async ({ base }) => {
+    const password = 'ws-test-password-2026';
+    const origin = new URL(base).origin;
+    const call = async (method: string, params: Record<string, unknown> = {}, headers: Record<string, string> = {}) => {
+      const response = await fetch(`${base}/api/rpc`, { method: 'POST', headers: { 'content-type': 'application/json', host: new URL(base).host, ...headers }, body: JSON.stringify({ id: crypto.randomUUID(), protocol: 2, method, params, idempotencyKey: crypto.randomUUID() }) });
+      return { response, body: await response.json() as Record<string, any> };
+    };
+    const configured = await call('auth.password.set', { password }, { origin });
+    assert.equal(configured.body.ok, true, JSON.stringify(configured.body));
+    const unauthenticated = new WebSocket(`${base.replace('http://', 'ws://')}/ws`);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('未认证 WS 连接未被拒绝')), 10_000);
+      unauthenticated.once('open', () => { clearTimeout(timer); reject(new Error('未认证 WS 连接不应成功')); });
+      unauthenticated.once('error', () => { clearTimeout(timer); resolve(); });
+    });
+    unauthenticated.terminate();
+    const badOriginLogin = await call('auth.login', { password }, { origin: 'https://evil.invalid' });
+    assert.equal(badOriginLogin.body.error.code, 'AGKER_CSRF_REJECTED');
+    const socket = new WebSocket(`${base.replace('http://', 'ws://')}/ws`, { origin: 'https://evil.invalid' });
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('预期连接被拒绝，但 10s 内既没连上也没报错')), 10_000);

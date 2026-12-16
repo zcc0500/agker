@@ -30,7 +30,7 @@ test('migrate：全新库从 0 到当前版本，建表并写入迁移记录', (
     const report = migrate(db);
     assert.equal(report.from, 0);
     assert.equal(report.to, MIGRATIONS.length);
-    assert.deepEqual(report.applied, ['001_init']);
+    assert.deepEqual(report.applied, ['001_init', '002_settings']);
     assert.ok(hasTable(db, 'app_meta'));
     assert.equal(db.pragmas().userVersion, MIGRATIONS.length, 'PRAGMA user_version 与迁移版本同步');
 
@@ -42,7 +42,7 @@ test('migrate：全新库从 0 到当前版本，建表并写入迁移记录', (
       id: string;
       checksum: string;
     }>;
-    assert.equal(rows.length, 1);
+    assert.equal(rows.length, 2);
     assert.equal(rows[0]?.id, '001_init');
     assert.equal(rows[0]?.checksum, migrationChecksum(MIGRATIONS[0] as Migration));
   });
@@ -54,7 +54,7 @@ test('migrate：重复执行是幂等的（不重复应用、不报错）', () =
     const second = migrate(db);
     assert.deepEqual(second.applied, []);
     assert.equal(second.from, second.to);
-    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, 1);
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, 2);
   });
 });
 
@@ -62,15 +62,16 @@ test('rollback：回滚后表被删除，可再次前进（迁移真实可回滚
   withDb((db) => {
     migrate(db);
     const result = rollback(db);
-    assert.deepEqual(result.rolledBack, ['001_init']);
-    assert.equal(result.to, 0);
-    assert.equal(hasTable(db, 'app_meta'), false, 'down 必须真正删掉本迁移建的表');
-    assert.equal(db.pragmas().userVersion, 0);
-    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, 0);
+    assert.deepEqual(result.rolledBack, ['002_settings']);
+    assert.equal(result.to, 1);
+    assert.equal(hasTable(db, 'settings'), false, 'down 必须真正删除本迁移设置表');
+    assert.equal(hasTable(db, 'app_meta'), true, '回滚新迁移不能碰历史迁移');
+    assert.equal(db.pragmas().userVersion, 1);
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, 1);
 
     const again = migrate(db);
-    assert.deepEqual(again.applied, ['001_init'], '回滚后可以重新前进');
-    assert.ok(hasTable(db, 'app_meta'));
+    assert.deepEqual(again.applied, ['002_settings'], '回滚后可以重新前进');
+    assert.ok(hasTable(db, 'settings'));
   });
 });
 

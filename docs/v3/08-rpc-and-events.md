@@ -1,8 +1,8 @@
 # 08 RPC 与事件契约
 
-> 状态：**除 §1.1 标注「现状」的三条路由外，本文件全部为提案**。基座既没有 RPC 分发器，也没有业务事件通道
-> （`src/shared/protocol.ts` 只有 `server.ready`/`ping`/`echo`/`error`；`src/server/ws/hub.ts` 只做心跳与未知帧可见化）。
-> 契约一旦落地，改动必须走「新增字段 + 协议号 +1」，不允许原地改语义。
+> 状态：§1.1 是 M0 基座历史现状；M1 已落地的最小子集见下方实现注记，其余方法仍为提案，不能据方法表推断已实现。
+> 当前实现位于 `src/server/rpc.ts`、`src/server/http/server.ts`、`src/server/ws/hub.ts`：协议号为 2，已支持 `system.hello`、`auth.status`、`auth.password.set`、`auth.login`、`auth.logout`、`auth.sessions.revoke`、`settings.get/set/reset`，并有持久化 events 与 `mutation_receipts`。
+> `settings.secret.*` 未注册（没有密钥加密设施前不开放）；WS 支持会话身份、`hello.since` 重放与超窗 resync，但当前只写入本 M1 安全/设置事件。后续契约变更仍须新增字段并升级协议号，不原地改变已发布语义。
 
 ## 1. 传输与端点
 

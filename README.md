@@ -49,7 +49,7 @@ docker run --rm -v "$PWD":/work -w /work debian:12 bash /work/scripts/ci-fpk-deb
 ## 安全边界
 
 - `AGKER_HOME`（默认 `/vol1/@appdata/agker`）放数据库、日志与 npm 全局目录：不入库、不导出。
-- 除 `/health` 外都要求回环访问或 `X-Agker-Token`；这**不是**完整用户认证，别直接暴露公网。
+- `/health` 永远开放；首启前 API/WS 仅允许 loopback。首启设置访问口令后，API 与 WS 需要设备 session cookie，写命令还需同源与 CSRF 校验；旧 `AGKER_ACCESS_TOKEN` 只保留兼容守卫，不替代设备会话。
 - 路径访问一律经 `resolveWithin`（拒绝绝对路径、`..`、盘符/数据流、符号链接逃逸）。
 - 打包必须 `AGKER_NOSIGN=1`；仓库不保管签名私钥，也不发布 Release。
 
