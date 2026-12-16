@@ -12,6 +12,10 @@
 |---|---|---|---|
 | `schema_migrations` | 迁移器自建 | 现状 | `version / id / description / checksum / applied_at` |
 | `app_meta` | `001_init` | 现状 | `key / value / updated_at`，已写入 `schema_owner=agker-v3` |
+| `settings` / `settings_group_meta` / `auth_secrets` / `sessions` / `events` / `mutation_receipts` / `audit_log` | `002_settings` | 现状 | M1 口令、设备会话、事件、幂等与审计 |
+| `model_providers` / `provider_models` / `provider_secrets` / `provider_jobs` | `003_models_templates` | 现状 | 服务商、加密密钥、模型目录与异步探测 job |
+| `agents` / `agent_routes` / `templates` / `agent_template_bindings` | `003_models_templates` | 现状 | Agent 状态、路由、模板多绑定 |
+| `agent_jobs` | `003_models_templates` | 现状 | npm 安装/更新/卸载 job：`state`、`progress_json`、`output_tail`、错误码与起止时间 |
 
 迁移接口与事务规则以 `docs/v3/02-data-model.md` 为准（`STRICT` 表、`BEGIN IMMEDIATE`、SAVEPOINT 嵌套、
 checksum 校验、`AGKER_DB_SCHEMA_AHEAD` 拒绝降级）。`migrate()` / `rollback()` / `schemaStatus()`
@@ -27,7 +31,7 @@ checksum 校验、`AGKER_DB_SCHEMA_AHEAD` 拒绝降级）。`migrate()` / `rollb
 | 软删除 | 只有「用户可见对象」（会话、任务、项目、服务商、模板）用 `deleted_at`；事件与审计**永不删** |
 | 版本 | 需要并发保护的聚合带 `revision INTEGER NOT NULL DEFAULT 0`，`UPDATE ... WHERE id=? AND revision=?`，影响 0 行 → `AGKER_STATE_CONFLICT` |
 | 外键 | `PRAGMA foreign_keys=ON`（基座已开）；删除策略显式写 `ON DELETE RESTRICT/CASCADE`，不靠默认 |
-| 迁移编号 | 按领域分文件、只追加，**编号即应用顺序**（版本 = 下标 + 1，见 `02`）：`002_settings`、`003_workspace`、`004_providers`、`005_agents_templates`、`006_skills_mcp`、`007_conversations`、`008_events_outbox`、`009_approvals`、`010_tasks`、`011_squads`、`012_audit` |
+| 迁移编号 | 按领域分文件、只追加，**编号即应用顺序**（版本 = 下标 + 1，见 `02`）。已落地：`002_settings`、`003_models_templates`（服务商/路由/Agent/模板/job）；后续按实际顺序追加，不复用已发布编号 |
 | 每个迁移 | 必须给真实可执行的 `down`；新增索引/表一律可逆（删表/删索引） |
 
 **为什么分领域文件**：v1/v2 的教训是「字段未定型的表进了迁移就改不了」。按领域切分后，单个模块的改动只影响自己的迁移，
@@ -153,21 +157,34 @@ CREATE TABLE agent_routes (
 
 ## 4. Agent、模板、技能、MCP
 
-### 4.1 `agents`（提案，`005_agents_templates`）
+### 4.1 `agents`（现状，`003_models_templates`）
 
 ```sql
 CREATE TABLE agents (
-  id           TEXT PRIMARY KEY,           -- 稳定 slug：'claude'、'codex'
+  id           TEXT PRIMARY KEY,           -- 稳定 slug：'claude'、'codex'、'opencode'
   display_name TEXT NOT NULL,
-  npm_package  TEXT,                       -- 安装来源；null = 只能外部安装
+  npm_package  TEXT NOT NULL,              -- 安装来源；默认包名
+  install_prefix TEXT NOT NULL,             -- `<AGKER_HOME>/agents/<id>`（npm --prefix）
+  cli_path     TEXT,                        -- 已核验可执行的 CLI shim
+  default_template_id TEXT REFERENCES templates(id) ON DELETE SET NULL,
   install_state TEXT NOT NULL CHECK (install_state IN ('missing','installed','failed')) DEFAULT 'missing',
   ready_state   TEXT NOT NULL CHECK (ready_state IN ('missing','installed','unauthenticated','ready','unknown')) DEFAULT 'missing',
   version      TEXT, detected_at TEXT, last_error TEXT,
   updated_at   TEXT NOT NULL
 ) STRICT;
+
+CREATE TABLE agent_jobs (
+  id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('install','update','uninstall')),
+  state TEXT NOT NULL CHECK (state IN ('queued','running','succeeded','failed')),
+  progress_json TEXT NOT NULL DEFAULT '{}', output_tail TEXT NOT NULL DEFAULT '',
+  error_code TEXT, error_message TEXT, started_at TEXT, finished_at TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX idx_agent_jobs_created ON agent_jobs(created_at DESC);
 ```
 
-`ready_state='unknown'` 是一等状态：探测失败不能被当成 ready（对应 `08` §3.5）。
+`ready_state='unknown'` 是一等状态：探测失败不能被当成 ready（对应 `08` §3.5）。`agent_jobs.output_tail` 是脱敏并截断后的 npm 输出尾部；重启后遗留的 queued/running 任务标失败并写原因。
 
 ### 4.2 `templates` / `agent_template_bindings`（提案）
 
@@ -188,7 +205,7 @@ CREATE TABLE templates (
 
 CREATE TABLE agent_template_bindings (
   agent_id    TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-  template_id TEXT NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+  template_id TEXT NOT NULL REFERENCES templates(id) ON DELETE RESTRICT,  -- 被绑定时拒绝删除（接口层给引用清单）
   is_default  INTEGER NOT NULL CHECK (is_default IN (0,1)) DEFAULT 0,
   created_at  TEXT NOT NULL,
   PRIMARY KEY (agent_id, template_id)

@@ -1,8 +1,8 @@
 # 08 RPC 与事件契约
 
-> 状态：§1.1 是 M0 基座历史现状；M1 已落地的最小子集见下方实现注记，其余方法仍为提案，不能据方法表推断已实现。
-> 当前实现位于 `src/server/rpc.ts`、`src/server/http/server.ts`、`src/server/ws/hub.ts`：协议号为 2，已支持 `system.hello`、`auth.status`、`auth.password.set`、`auth.login`、`auth.logout`、`auth.sessions.revoke`、`settings.get/set/reset`，并有持久化 events 与 `mutation_receipts`。
-> `settings.secret.*` 未注册（没有密钥加密设施前不开放）；WS 支持会话身份、`hello.since` 重放与超窗 resync，但当前只写入本 M1 安全/设置事件。后续契约变更仍须新增字段并升级协议号，不原地改变已发布语义。
+> 当前实现位于 `src/server/rpc.ts`，agent CLI 生命周期位于 `src/server/agents/manager.ts`。M1 安全/设置、M2 providers/routes/agents/templates 均有服务端实现与契约测试；尚未实现的方法仍为提案，不能据方法表推断产品 UI 已接入。
+> Agents 安装/更新/卸载调用配置注入的 `AGKER_NODE` + `AGKER_NPM`（未设置 npm 时仅按 Node 安装布局查找 npm-cli.js），每 Agent 使用 `<AGKER_HOME>/agents/<id>` 私有 npm prefix；job 持久在 `agent_jobs`，由 `agents.job` 读取。只验证 CLI shim 可执行与 `--version` 成功，登录态固定报 `unauthenticated`，不冒充可对话。
+> `providers.test` 当前只请求 loopback `/models`，返回 `probe: "models-catalog"`、`inferenceVerified: false`；这是模型目录/连接探测，不是推理验证。外部地址在本阶段失败关闭。
 
 ## 1. 传输与端点
 
@@ -137,7 +137,7 @@ POST /api/rpc                    WS /ws
 | `providers.create` | 新增（`kind` 决定默认 `baseUrl` 与协议，用户只填必要字段） | 键 | `providers.changed` |
 | `providers.update` | 改名/改 baseUrl/改 kind/启停 | 键 | `providers.changed` |
 | `providers.delete` | 删除；**被路由引用时拒绝**并返回引用清单 | 键 | `providers.changed` |
-| `providers.test` | 测连通（`jobId` + 进度事件） | 键 | `providers.test` |
+| `providers.test` | 异步探测 `baseUrl/models`；响应明确标记 `probe=models-catalog` 与 `inferenceVerified=false`，仅用于连接/目录探测，不代表 chat/completions、responses 或 messages 推理可用 | 键 | `providers.test` |
 | `providers.fetchModels` | 自动拉取模型列表（失败时明确「手动填写」路径） | 键 | `providers.models` |
 
 ### 3.4 `routes`
@@ -153,10 +153,12 @@ POST /api/rpc                    WS /ws
 
 | 方法 | 用途 | 幂等 | 事件 |
 |---|---|---|---|
-| `agents.list` | 已检测的 CLI：名称、版本、`installState`、`readyState`、默认模型/模板 | 读 | — |
-| `agents.detect` | 重新探测（PATH、版本、登录态） | 键 | `agents.changed` |
-| `agents.install` / `agents.update` / `agents.uninstall` | 走内置 npm（`jobId` + 进度事件）；失败返回 npm 原始输出尾部 | 键 | `agents.install` / `agents.changed` |
-| `agents.setDefaultTemplate` | 设某 Agent 的默认模板 | 键 | `agents.changed` |
+| `agents.list` | Agent 名称/版本/安装态/就绪态、私有 prefix/CLI 路径、默认模板、多模板绑定、provider/route 当前状态与最近 job | 读 | — |
+| `agents.detect` | 检测私有 prefix 下的 CLI；只有版本命令成功才报 `installed/unauthenticated`，探测失败是 `unknown` | 键 | `agents.changed` |
+| `agents.install` / `agents.update` / `agents.uninstall` | 执行配置注入的内置 node/npm，使用 Agent 专属 `<AGKER_HOME>/agents/<id>` prefix；返回 jobId，`agents.job` 读取持久状态/进度/截断输出；成功前核验安装包、CLI shim 与版本 | 键 | `agents.install` / `agents.changed` |
+| `agents.setDefaultTemplate` | 设默认模板并同步绑定表、Agent 状态；设置界面可回读 | 键 | `agents.changed` |
+
+`AGKER_NODE` 注入 node 可执行文件；`AGKER_NPM` 可选注入 npm-cli.js，缺省时只按 Node 目录布局查找，不回退到 PATH 上的系统 npm。Agent npm 安装前缀、HOME、npmrc、cache 均在 AGKER_HOME；安装来源限包名、AGKER_HOME 内本地 tarball 或 loopback URL。
 
 `readyState` 取值固定：`missing`（未安装） / `installed`（有二进制） / `unauthenticated`（需登录） / `ready`（可对话） / `unknown`（探测失败，**不得**当成 ready）。
 
@@ -399,11 +401,16 @@ workspace.changed
 
 | 项 | 状态 |
 |---|---|
-| `POST /api/rpc` 与分发器 | 提案（不存在） |
-| 事件信封 / `seq` / `epoch` / `hello` 补齐 | 提案（`/ws` 只有 `server.ready`/`pong`/`echo`） |
-| `mutation_receipts` 幂等 | 提案（无表） |
-| 用户口令 + 设备会话 + CSRF | 提案（现状是回环/单 token） |
-| 密钥加密与只写不读 | 提案（无设置模块） |
-| 错误对象 + `hint` | **部分**：`AgkerError` 已有 `{code,message,hint,details}` 与 11 个码（现状） |
-| WS 未知帧失败关闭 | **现状**（`src/server/ws/hub.ts:106-115`） |
-| `reconcile()` 重启恢复 | 提案 |
+| `POST /api/rpc` 与分发器 | **现状**（M1） |
+| 事件信封 / `seq` / `epoch` / `hello` 补齐 | 部分：事件已落库并可广播，WS 客户端补齐/重放语义未实现 |
+| `mutation_receipts` 幂等 | **现状** |
+| 用户口令 + 设备会话 + CSRF | **现状** |
+| 密钥加密与只写不读 | **现状**（providers） |
+| `providers.*` / `routes.*` / `templates.*` | **现状**（M2，契约测试在 `src/server/rpc.models.test.ts`） |
+| `agents.list/detect/install/update/uninstall/job/setDefaultTemplate` | **现状**（M2，实现在 `src/server/agents/manager.ts`，真实 npm 测试在 `manager.test.ts` 与 `rpc.agents.test.ts`） |
+| `providers.test` 推理端点验证 | **未实现**：仅 loopback `/models` 模型目录探测，响应带 `inferenceVerified=false` |
+| 错误对象 + `hint` | **现状** |
+| WS 未知帧失败关闭 | **现状**（`src/server/ws/hub.ts`） |
+| `reconcile()` 重启恢复 | 部分：Agent npm 遗留 job 标失败；会话/任务/团队恢复属 M3+ |
+| `settings.secret.*` / `settings.export` | 未实现 |
+| `skills.*` / `mcp.*` / `chat.*` / `tasks.*` / `squads.*` / `workspace.*` / `audit.list` | 未实现 |

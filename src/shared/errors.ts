@@ -23,6 +23,13 @@ export type AgkerErrorCode =
   | 'AGKER_IDEMPOTENCY_CONFLICT'
   | 'AGKER_STATE_CONFLICT'
   | 'AGKER_LOG_WINDOW_EXCEEDED'
+  | 'AGKER_PROVIDER_UNAVAILABLE'
+  | 'AGKER_PROVIDER_SECRET_UNAVAILABLE'
+  | 'AGKER_PROVIDER_IN_USE'
+  | 'AGKER_TEMPLATE_IN_USE'
+  | 'AGKER_ROUTE_MISSING'
+  | 'AGKER_AGENT_NOT_READY'
+  | 'AGKER_NPM_INSTALL_FAILED'
   | 'AGKER_INTERNAL';
 
 export interface AgkerErrorOptions {
@@ -65,6 +72,10 @@ function defaultStatus(code: AgkerErrorCode): number {
       return 403;
     case 'AGKER_IDEMPOTENCY_CONFLICT':
     case 'AGKER_STATE_CONFLICT':
+    case 'AGKER_PROVIDER_IN_USE':
+    case 'AGKER_TEMPLATE_IN_USE':
+    case 'AGKER_ROUTE_MISSING':
+    case 'AGKER_AGENT_NOT_READY':
       return 409;
     case 'AGKER_HTTP_BAD_REQUEST':
     case 'AGKER_PROTOCOL_MISMATCH':
@@ -78,6 +89,9 @@ function defaultStatus(code: AgkerErrorCode): number {
     case 'AGKER_DB_SCHEMA_AHEAD':
     case 'AGKER_DB_MIGRATION_FAILED':
     case 'AGKER_HTTP_INTERNAL':
+    case 'AGKER_PROVIDER_UNAVAILABLE':
+    case 'AGKER_PROVIDER_SECRET_UNAVAILABLE':
+    case 'AGKER_NPM_INSTALL_FAILED':
     case 'AGKER_INTERNAL':
     case 'AGKER_LOG_WINDOW_EXCEEDED':
       return 500;

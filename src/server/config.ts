@@ -21,6 +21,11 @@ export interface ServerConfig {
   /** 日志目录：<home>/logs。 */
   logDir: string;
   dbFile: string;
+  /** Packaged Node/npm executables used for private Agent prefixes. */
+  nodePath: string;
+  npmPath: string;
+  /** 可选 npm registry（例如内网镜像）；空串表示用 npm 默认。 */
+  npmRegistry: string;
   /** 前端静态资源根目录；开发期可用 AGKER_PUBLIC 指向 Vite 产物。 */
   publicDir: string | null;
   /** 是否由 fnOS 安装包启动（fpk 的 cmd/common 会导出 AGKER_PACKAGED=1）。 */
@@ -49,6 +54,9 @@ export function readServerConfig(
     dataDir,
     logDir: join(home.home, 'logs'),
     dbFile: join(dataDir, 'agker.db'),
+    nodePath: env['AGKER_NODE'] || process.execPath,
+    npmPath: env['AGKER_NPM'] || '',
+    npmRegistry: env['AGKER_NPM_REGISTRY'] || '',
     publicDir,
     packaged: env['AGKER_PACKAGED'] === '1',
   };

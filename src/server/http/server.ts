@@ -47,7 +47,7 @@ export async function startServer(deps: ServerDeps): Promise<AgkerServer> {
   const startedAt = now().toISOString();
   const accessToken = deps.accessToken ?? null;
   const hub = new EventHub({ version: config.version, startedAt, logger, db });
-  const rpc = createRpcService({ db, host: config.host, startedAt, version: config.version, onEvents: (events) => hub.broadcastEvents(events) });
+  const rpc = createRpcService({ db, host: config.host, dataDir: config.dataDir, home: config.home, nodePath: config.nodePath, npmPath: config.npmPath, npmRegistry: config.npmRegistry, startedAt, version: config.version, onEvents: (events) => hub.broadcastEvents(events) });
   const log = logger.child({ mod: 'http' });
 
   const server = createServer((req, res) => {

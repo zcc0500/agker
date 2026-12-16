@@ -53,6 +53,9 @@ async function withServer(options: HarnessOptions, fn: (harness: Harness) => Pro
     dbFile: join(dataDir, 'agker.db'),
     publicDir,
     packaged: false,
+    nodePath: process.execPath,
+    npmPath: '',
+    npmRegistry: '',
   };
 
   const db = openDatabase({ file: config.dbFile });
@@ -89,7 +92,7 @@ test('GET /health：开放、真实反映数据库与迁移状态', async () => 
     assert.equal(body['protocol'], 2);
     assert.equal(body['db'].journalMode, 'wal');
     assert.equal(body['db'].foreignKeys, true);
-    assert.equal(body['db'].schema.current, 2, '启动时应已完成迁移');
+    assert.equal(body['db'].schema.current, 3, '启动时应已完成迁移');
     assert.equal(body['db'].schema.pending, 0);
     assert.equal(body['staticAssets'], 'builtin-placeholder');
     assert.ok(typeof body['uptimeMs'] === 'number');
@@ -379,6 +382,9 @@ test('关闭后不再接受连接', async () => {
     dbFile: join(dataDir, 'agker.db'),
     publicDir: null,
     packaged: false,
+    nodePath: process.execPath,
+    npmPath: '',
+    npmRegistry: '',
   };
   const db = openDatabase({ file: config.dbFile });
   migrate(db);

@@ -72,6 +72,11 @@ try {
     if (forward.applied.length !== migrations.MIGRATIONS.length) {
       throw new Error(`applied=${JSON.stringify(forward.applied)}，期望 ${migrations.MIGRATIONS.length} 个`);
     }
+    for (const migration of migrations.MIGRATIONS) {
+      for (const match of migration.up.matchAll(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)/gi)) {
+        if (db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get(match[1]) === undefined) throw new Error(`迁移 ${migration.id} 声明的索引 ${match[1]} 未生效`);
+      }
+    }
   });
 
   const pragmas = db.pragmas();
@@ -94,22 +99,39 @@ try {
   });
 
   db.prepare("INSERT INTO app_meta (key,value,updated_at) VALUES ('smoke_sentinel','preserve-me',?)").run(new Date().toISOString());
+  const latestMigration = migrations.MIGRATIONS.at(-1);
+  const priorVersion = migrations.MIGRATIONS.length - 1;
+  if (!latestMigration) throw new Error('迁移登记表为空');
+  const introducedTables = [...latestMigration.up.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)/gi)].map((match) => match[1]);
+  const introducedIndexes = [...latestMigration.up.matchAll(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)/gi)].map((match) => match[1]);
+  const introducedTriggers = [...latestMigration.up.matchAll(/CREATE\s+(?:TEMP\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)/gi)].map((match) => match[1]);
+  const introducedViews = [...latestMigration.up.matchAll(/CREATE\s+(?:TEMP\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)/gi)].map((match) => match[1]);
+  const introducedObjects = [
+    ...introducedTables.map((name) => ['table', name]),
+    ...introducedIndexes.map((name) => ['index', name]),
+    ...introducedTriggers.map((name) => ['trigger', name]),
+    ...introducedViews.map((name) => ['view', name]),
+  ];
   const rolled = migrations.rollback(db);
   check('迁移：回滚最新版仅移除其对象并保留历史数据', () => {
-    const settingsTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='settings'").get();
     const appMetaTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='app_meta'").get();
+    const schemaOwner = db.prepare("SELECT value FROM app_meta WHERE key='schema_owner'").get();
     const sentinel = db.prepare("SELECT value FROM app_meta WHERE key='smoke_sentinel'").get();
     const userVersion = db.pragmas().userVersion;
-    if (rolled.rolledBack.length !== 1 || rolled.rolledBack[0] !== '002_settings' || settingsTable !== undefined || appMetaTable === undefined || sentinel?.value !== 'preserve-me' || userVersion !== 1) {
-      throw new Error(`rolledBack=${JSON.stringify(rolled.rolledBack)}, settings仍存在=${settingsTable !== undefined}, app_meta存在=${appMetaTable !== undefined}, sentinel=${JSON.stringify(sentinel)}, user_version=${userVersion}`);
+    const remaining = introducedObjects.filter(([type, name]) => db.prepare('SELECT name FROM sqlite_master WHERE type=? AND name=?').get(type, name) !== undefined);
+    if (rolled.rolledBack.length !== 1 || rolled.rolledBack[0] !== latestMigration.id || remaining.length > 0 || appMetaTable === undefined || schemaOwner?.value !== 'agker-v3' || sentinel?.value !== 'preserve-me' || userVersion !== priorVersion) {
+      throw new Error(`rolledBack=${JSON.stringify(rolled.rolledBack)}, latest=${latestMigration.id}, remaining=${JSON.stringify(remaining)}, app_meta=${appMetaTable !== undefined}, schemaOwner=${JSON.stringify(schemaOwner)}, sentinel=${JSON.stringify(sentinel)}, user_version=${userVersion}`);
     }
   });
 
   const again = migrations.migrate(db);
   check('迁移：回滚后可再次前进且保留历史数据', () => {
     const sentinel = db.prepare("SELECT value FROM app_meta WHERE key='smoke_sentinel'").get();
-    if (again.applied.length !== 1 || again.applied[0] !== '002_settings' || db.pragmas().userVersion !== migrations.MIGRATIONS.length || sentinel?.value !== 'preserve-me') {
+    if (again.applied.length !== 1 || again.applied[0] !== latestMigration.id || db.pragmas().userVersion !== migrations.MIGRATIONS.length || sentinel?.value !== 'preserve-me') {
       throw new Error(`applied=${JSON.stringify(again.applied)}, user_version=${db.pragmas().userVersion}, sentinel=${JSON.stringify(sentinel)}`);
+    }
+    for (const [type, name] of introducedObjects) {
+      if (db.prepare('SELECT name FROM sqlite_master WHERE type=? AND name=?').get(type, name) === undefined) throw new Error(`前进后未恢复 ${type} ${name}`);
     }
   });
 } finally {

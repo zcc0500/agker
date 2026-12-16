@@ -1,8 +1,7 @@
 # 10 验收用例矩阵
 
-> 状态：**§1 为现状（可执行、已跑过）；§2–§5 全部为提案**。仓库里当前可跑的门禁只有基座那几条，
-> 下面用例表描述的是 v3 全量交付必须全部变绿的集合；未跑过的不得写成通过。
-> `scripts/acceptance.sh` **尚未创建**（任务书 §4.1 要求），见 §5。
+> 状态：§1 为基座现状；M2 服务商/路由/Agent/模板的契约测试已落地并纳入 `npm test`，其余 M1/M3+ 与打包/E2E 仍为提案。未跑过的不得写成通过。
+> `scripts/acceptance.sh` **尚未创建**（任务书 §4.1 要求），见 §5。M2 的本地实跑证据见 `src/server/agents/manager.test.ts`、`src/server/rpc.agents.test.ts`。
 > 用例 ID 规则：`AC-<域>-<两位序号>`。域：`SET` 设置 / `SEC` 安全 / `PRV` 服务商 / `RT` 路由 / `AGT` 智能体 /
 > `TPL` 模板 / `EXT` 技能与 MCP / `CHAT` 会话 / `TASK` 任务 / `SQ` 团队 / `WS` 工作区 / `PKG` 打包 / `LIFE` 生命周期 / `REL` 恢复。
 
@@ -13,7 +12,7 @@
 | `npm ci` | 依赖安装（`ws` 为唯一运行时依赖） | `package.json` | 本机 / CI |
 | `npm run typecheck` | `tsc -p tsconfig.json`（strict） | `package.json:21` | 本机 / CI |
 | `npm run build` | esbuild 打单文件 CJS，`target=node22` | `scripts/build.mjs` | 本机 / CI |
-| `npm test` | `node --test`（基座 52 用例） | `scripts/test.mjs` | 本机 / CI |
+| `npm test` | `node --test`（当前 65 用例，含 M2 Agent/provider 生命周期） | `scripts/test.mjs` | 本机 / CI |
 | `node scripts/verify.mjs` | typecheck → build → test → smoke(db+paths) → smoke(server) | `scripts/verify.mjs` | 本机 / CI |
 | `node scripts/smoke-db-paths.mjs` | 迁移前进/回滚/再前进 + 路径保护 | `scripts/smoke-db-paths.mjs` | 本机 / CI |
 | `bash scripts/lifecycle-test.sh` | 安装→运行→写数据→升级保留→卸载保留数据 | `scripts/lifecycle-test.sh` | Git Bash / Debian |
@@ -60,8 +59,8 @@
 
 | ID | 用例 | 断言 | 证据 |
 |---|---|---|---|
-| `AC-AGT-01` | 检测就绪状态 | `missing/installed/unauthenticated/ready/unknown` 五态都有用例；探测失败必为 `unknown`，**不得**为 `ready` | 五态断言 |
-| `AC-AGT-02` | 安装走内置 npm | 通过内置 `node/bin/npm` 安装一个真实 registry 包成功；失败时 `details.tail` 含 npm 原始输出 | 安装日志 |
+| `AC-AGT-01` | 检测就绪状态 | 已覆盖 `missing/installed/unauthenticated/unknown`；探测失败必为 `unknown`，**不得**为 `ready`。`ready` 仍需真实 Agent 登录/对话探测（M3） | `manager.test.ts` 检测断言 |
+| `AC-AGT-02` | 安装走内置 npm | 已用本地真实 `.tgz` 运行内置 node/npm 的 install/update/uninstall；失败保留 `agent_jobs` 截断输出。真实 registry/FPK 产物安装仍待 M7 | `manager.test.ts` / `rpc.agents.test.ts` |
 | `AC-TPL-01` | 新建/编辑/复制/删除自定义模板 | 内置模板不可删、可复制；复制后 `based_on` 指向源 | CRUD 断言 |
 | `AC-TPL-02` | **多模板绑定** | 一个 Agent 绑定 3 个模板成功；其中恰好 1 个 `is_default`；再设第 2 个默认 → 旧的自动取消（唯一索引保证） | 绑定表快照 |
 | `AC-TPL-03` | 删除被绑定模板 | 被 Agent 绑定时拒绝并说明；或按实现选择级联并明确提示（二选一，实现时定稿并写进文档） | 反例 |
