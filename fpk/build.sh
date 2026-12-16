@@ -48,13 +48,24 @@ else
     [ "${!flag:-0}" != 1 ] || { printf '%s is no longer supported; use a complete local runtime or AGKER_SKIP_NODE=1\n' "$flag" >&2; exit 2; }
   done
   mkdir -p "$PKG/app/server/node/bin" "$PKG/app/server/node/lib"
-  cp -aL "$RUNTIME/bin/node" "$RUNTIME/bin/npm" "$RUNTIME/bin/npx" "$PKG/app/server/node/bin/"
+  install -m 755 "$RUNTIME/bin/node" "$PKG/app/server/node/bin/node"
   cp -aL "$RUNTIME/lib/node_modules" "$PKG/app/server/node/lib/"
   install -m 755 "$LIBATOMIC" "$PKG/app/server/node/lib/libatomic.so.1"
+  # The package audit forbids symlinks, so bin/npm and bin/npx cannot stay links
+  # into lib/node_modules; dereferenced copies break require('../lib/cli.js').
+  for tool in npm npx; do
+    shim="$PKG/app/server/node/bin/$tool"
+    printf '%s\n' '#!/bin/sh' \
+      'basedir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)' \
+      "exec \"\$basedir/node\" \"\$basedir/../lib/node_modules/npm/bin/$tool-cli.js\" \"\$@\"" > "$shim"
+    chmod 755 "$shim"
+  done
   # Literal $ORIGIN, without the old stray backslash.
   patchelf --set-rpath '$ORIGIN/../lib' "$PKG/app/server/node/bin/node"
   "$PKG/app/server/node/bin/node" --version
-  "$PKG/app/server/node/bin/node" "$PKG/app/server/node/lib/node_modules/npm/bin/npm-cli.js" --version
+  # Run the packaged shims themselves so a broken npm/npx launcher fails the build.
+  "$PKG/app/server/node/bin/npm" --version
+  "$PKG/app/server/node/bin/npx" --version
 fi
 printf '== 3/4 version and recursive asset cache stamp\n'
 python3 -I - "$PKG/manifest" "$VERSION" <<'PY'
