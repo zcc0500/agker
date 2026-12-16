@@ -1,4 +1,10 @@
 #!/bin/bash
-# Runs before fnOS applies files and creates var/home: validate only, create nothing here.
+# 安装第一步：此时应用文件还没落地，只校验向导参数，不创建目录、不检查文件。
 source "$(dirname "$0")/common"
-[ -n "$WEB_PORT" ] || exit 1
+
+# common 已经把端口规范化并校验过范围，这里只确认拿到了值。
+[ -n "${WEB_PORT:-}" ] || {
+  printf '缺少 Web 端口参数（launcher_port）\n' >&2
+  exit 1
+}
+exit 0

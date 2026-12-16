@@ -4,7 +4,7 @@
     "items": [
       { "type": "text", "field": "launcher_port", "label": "Web 端口", "initValue": "4790",
         "rules": [ { "required": true, "message": "请输入 1–65535 的端口" }, { "pattern": "^[0-9]{1,5}$", "message": "请输入有效端口" } ] },
-      { "type": "tips", "helpText": "默认监听 0.0.0.0:4790。模型接入默认走本地代理，可在应用内配置上游（如 magpie 或任意兼容服务商）。" }
+      { "type": "tips", "helpText": "安装包已内置 Node 22 运行时与 npm/npx，装完即可在应用内安装 Agent。默认监听 0.0.0.0:4790，可在应用设置里改端口（改完自动重启生效）。首次打开会进入配置向导：设置访问口令 → 安装 Agent → 配置模型服务商。" }
     ]
   }
 ]

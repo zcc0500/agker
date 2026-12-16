@@ -1,13 +1,24 @@
 #!/bin/bash
+# 升级完成：沿用已保存端口（不要回落到向导默认值），保留数据目录，重新拉起应用。
 source "$(dirname "$0")/common"
-# common already validated the port read from PORT_FILE. Prefer that persisted
-# port to a wizard/template default, and keep the child's exported port in sync.
+
 if [ -f "$PORT_FILE" ]; then
-  read -r saved < "$PORT_FILE"
-  [[ "$saved" =~ ^[0-9]{1,5}$ ]] && (( 10#$saved >= 1 && 10#$saved <= 65535 )) || exit 1
-  WEB_PORT="$((10#$saved))"
-  export AGKER_PORT="$WEB_PORT"
+  read -r saved <"$PORT_FILE"
+  if printf '%s' "$saved" | grep -Eq '^[0-9]{1,5}$' && [ "$((10#$saved))" -ge 1 ] && [ "$((10#$saved))" -le 65535 ]; then
+    WEB_PORT="$((10#$saved))"
+    export AGKER_PORT="$WEB_PORT"
+  else
+    printf '保存的端口「%s」非法，升级中止（不擅自改端口）\n' "$saved" >&2
+    exit 1
+  fi
 fi
-prepare_runtime_dirs
-printf '%s\n' "$WEB_PORT" > "$PORT_FILE"
-set_entry
+
+prepare_runtime_dirs || exit 1
+printf '%s\n' "$WEB_PORT" >"$PORT_FILE" || exit 1
+set_entry || exit 1
+
+if ! start_app; then
+  printf '升级后启动失败；数据仍在 %s，可回退到 upgrade-backups 下的快照。详见 %s\n' "$DATA_DIR" "$LOG_FILE" >&2
+  exit 1
+fi
+printf 'Agker 已升级并启动：http://%s:%s/\n' "$AGKER_HOST" "$WEB_PORT"

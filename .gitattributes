@@ -1,0 +1,17 @@
+# 统一换行：仓库里一律 LF。
+# fnOS 的生命周期钩子是 bash 脚本，CRLF 会导致 `<file>: /bin/bash^M: bad interpreter`。
+* text=auto eol=lf
+
+*.sh text eol=lf
+fpk/build.sh text eol=lf
+fpk/src/cmd/* text eol=lf
+scripts/*.sh text eol=lf
+
+# 二进制资源不做换行转换
+*.png binary
+*.PNG binary
+*.jpg binary
+*.ico binary
+*.fpk binary
+*.xz binary
+*.tgz binary

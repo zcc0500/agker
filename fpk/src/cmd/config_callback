@@ -1,5 +1,16 @@
 #!/bin/bash
+# 修改配置完成：写新端口、校准入口；应用在跑就重启到新端口，不重启会继续听旧端口。
 source "$(dirname "$0")/common"
-prepare_runtime_dirs
-printf '%s\n' "$WEB_PORT" > "$PORT_FILE"
-set_entry
+
+prepare_runtime_dirs || exit 1
+printf '%s\n' "$WEB_PORT" >"$PORT_FILE" || exit 1
+set_entry || exit 1
+
+if owned_pid >/dev/null 2>&1; then
+  stop_app || exit 1
+  start_app || {
+    printf '已保存新端口 %s，但应用未能启动；请查看 %s\n' "$WEB_PORT" "$LOG_FILE" >&2
+    exit 1
+  }
+fi
+printf '端口已更新为 %s\n' "$WEB_PORT"

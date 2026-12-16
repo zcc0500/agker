@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import { AgkerError } from '../../shared/errors.js';
+import { openDatabase, type AgkerDatabase } from './database.js';
+import { MIGRATIONS, migrate, migrationChecksum, rollback, schemaStatus } from './migrations.js';
+import type { Migration } from './migrations/types.js';
+
+function withDb(fn: (db: AgkerDatabase) => void): void {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'agker-mig-')));
+  const db = openDatabase({ file: join(dir, 'agker.db') });
+  try {
+    fn(db);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function hasTable(db: AgkerDatabase, name: string): boolean {
+  const row = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+  return row !== undefined;
+}
+
+test('migrate：全新库从 0 到当前版本，建表并写入迁移记录', () => {
+  withDb((db) => {
+    const report = migrate(db);
+    assert.equal(report.from, 0);
+    assert.equal(report.to, MIGRATIONS.length);
+    assert.deepEqual(report.applied, ['001_init']);
+    assert.ok(hasTable(db, 'app_meta'));
+    assert.equal(db.pragmas().userVersion, MIGRATIONS.length, 'PRAGMA user_version 与迁移版本同步');
+
+    const owner = db.prepare("SELECT value FROM app_meta WHERE key = 'schema_owner'").get() as { value: string };
+    assert.equal(owner.value, 'agker-v3');
+
+    const rows = db.prepare('SELECT version, id, checksum FROM schema_migrations ORDER BY version').all() as Array<{
+      version: number;
+      id: string;
+      checksum: string;
+    }>;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.id, '001_init');
+    assert.equal(rows[0]?.checksum, migrationChecksum(MIGRATIONS[0] as Migration));
+  });
+});
+
+test('migrate：重复执行是幂等的（不重复应用、不报错）', () => {
+  withDb((db) => {
+    migrate(db);
+    const second = migrate(db);
+    assert.deepEqual(second.applied, []);
+    assert.equal(second.from, second.to);
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, 1);
+  });
+});
+
+test('rollback：回滚后表被删除，可再次前进（迁移真实可回滚）', () => {
+  withDb((db) => {
+    migrate(db);
+    const result = rollback(db);
+    assert.deepEqual(result.rolledBack, ['001_init']);
+    assert.equal(result.to, 0);
+    assert.equal(hasTable(db, 'app_meta'), false, 'down 必须真正删掉本迁移建的表');
+    assert.equal(db.pragmas().userVersion, 0);
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, 0);
+
+    const again = migrate(db);
+    assert.deepEqual(again.applied, ['001_init'], '回滚后可以重新前进');
+    assert.ok(hasTable(db, 'app_meta'));
+  });
+});
+
+test('rollback：空库回滚是空操作；非法步数直接拒绝', () => {
+  withDb((db) => {
+    assert.deepEqual(rollback(db), { rolledBack: [], to: 0 });
+    assert.throws(
+      () => rollback(db, 0),
+      (error: unknown) => error instanceof AgkerError && error.code === 'AGKER_INTERNAL',
+    );
+  });
+});
+
+test('多步迁移：顺序应用、按倒序回滚、部分回滚停在中间版本', () => {
+  const steps: Migration[] = [
+    {
+      id: 'a',
+      description: '建 a',
+      up: 'CREATE TABLE a (id INTEGER PRIMARY KEY) STRICT;',
+      down: 'DROP TABLE a;',
+    },
+    {
+      id: 'b',
+      description: '建 b',
+      up: 'CREATE TABLE b (id INTEGER PRIMARY KEY) STRICT;',
+      down: 'DROP TABLE b;',
+    },
+  ];
+  withDb((db) => {
+    const report = migrate(db, steps);
+    assert.deepEqual(report.applied, ['a', 'b']);
+    assert.equal(db.pragmas().userVersion, 2);
+    assert.ok(hasTable(db, 'a') && hasTable(db, 'b'));
+
+    const partial = rollback(db, 1, steps);
+    assert.deepEqual(partial.rolledBack, ['b']);
+    assert.equal(partial.to, 1);
+    assert.ok(hasTable(db, 'a'), '只回滚最后一步，a 仍在');
+    assert.equal(hasTable(db, 'b'), false);
+
+    const rest = rollback(db, 5, steps);
+    assert.deepEqual(rest.rolledBack, ['a'], 'steps 大于已应用数量时回滚到 0');
+    assert.equal(rest.to, 0);
+  });
+});
+
+test('数据库版本高于代码：拒绝启动（AGKER_DB_SCHEMA_AHEAD）', () => {
+  withDb((db) => {
+    migrate(db);
+    db.prepare(
+      'INSERT INTO schema_migrations (version, id, description, checksum, applied_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(99, 'future', '来自更新版本', 'deadbeefdeadbeef', new Date().toISOString());
+    assert.throws(
+      () => migrate(db),
+      (error: unknown) =>
+        error instanceof AgkerError && error.code === 'AGKER_DB_SCHEMA_AHEAD' && error.hint.includes('匹配版本'),
+    );
+  });
+});
+
+test('已应用迁移被改动：checksum 校验失败而不是静默漂移', () => {
+  withDb((db) => {
+    migrate(db);
+    db.prepare("UPDATE schema_migrations SET checksum = 'tampered0000000' WHERE version = 1").run();
+    assert.throws(
+      () => migrate(db),
+      (error: unknown) => error instanceof AgkerError && error.code === 'AGKER_DB_MIGRATION_FAILED',
+    );
+  });
+});
+
+test('迁移失败的语句整体回滚，不会留下半张表', () => {
+  const broken: Migration[] = [
+    {
+      id: 'broken',
+      description: '第二条语句语法错误',
+      up: 'CREATE TABLE half (id INTEGER PRIMARY KEY) STRICT; CREATE TABLE half (id INTEGER);',
+      down: 'DROP TABLE half;',
+    },
+  ];
+  withDb((db) => {
+    assert.throws(() => migrate(db, broken));
+    assert.equal(hasTable(db, 'half'), false, '迁移失败必须回滚 DDL');
+    assert.equal(db.pragmas().userVersion, 0);
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, 0);
+  });
+});
+
+test('schemaStatus：报告当前版本与待应用数量', () => {
+  withDb((db) => {
+    const before = schemaStatus(db);
+    assert.deepEqual({ current: before.current, pending: before.pending }, { current: 0, pending: MIGRATIONS.length });
+    migrate(db);
+    const after = schemaStatus(db);
+    assert.equal(after.current, MIGRATIONS.length);
+    assert.equal(after.pending, 0);
+    assert.equal(after.applied.length, MIGRATIONS.length);
+  });
+});
+
+test('迁移登记表本身必须合规：id 唯一、up/down 非空', () => {
+  const ids = MIGRATIONS.map((migration) => migration.id);
+  assert.equal(new Set(ids).size, ids.length, '迁移 id 不能重复');
+  for (const migration of MIGRATIONS) {
+    assert.ok(migration.up.trim().length > 0, `${migration.id} 缺少 up`);
+    assert.ok(migration.down.trim().length > 0, `${migration.id} 缺少 down`);
+    assert.ok(migration.description.length > 0, `${migration.id} 缺少说明`);
+  }
+});

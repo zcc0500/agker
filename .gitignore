@@ -1,39 +1,48 @@
-# Rust build output
-/target/
-# Dependencies and browser reports
+# 依赖与构建产物
 /node_modules/
+/build/
+/.cache/
+/deliver/
+/ci-artifacts/
 /playwright-report/
 /test-results/
-# Private runtime state and investigation clones
+
+# FPK 打包中间产物
+/fpk/src/agker.fpk
+/fpk/devcert/
+/scripts/.runs/
+
+# 运行期数据与私有状态：绝不入库
 /.local/
 /.tmp/
-/.claude/
 /data/
 /workspaces/
 /npm-global/
 /agent-configs/
+/.claude/
+/.env
+.env.*
+!.env.example
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.sqlite
 *.sqlite3
 *.log
-.env
-.env.*
-!.env.example
+*.fpk
 *.pem
 *.key
+*.p12
+*.pfx
 id_rsa*
 credentials*.json
 settings.local.json
-# Local/generated packaging contents; keep fpk/src/app/ui and source assets
-/deliver/
-/fpk/devcert/
-/fpk/src/app/server/
-/fpk/src/agker.fpk
-/scripts/.runs/
-*.fpk
-# Editor and Python caches
+
+# 旧栈（v1/v2，Rust）构建产物：清理由「删除旧实现」步骤统一处理
+/target/
+
+# 编辑器与 Python 缓存
 .DS_Store
 __pycache__/
 *.pyc

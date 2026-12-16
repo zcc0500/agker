@@ -1,10 +1,15 @@
 #!/bin/bash
+# Agker v3 公共运行环境：所有 fnOS 生命周期钩子都 source 这个文件。
+# 设计原则：①不猜路径（优先 fnOS 导出的 TRIM_*）；②不碰别人的进程；③不改系统配置。
 set -eu
 umask 077
+
 APPNAME=agker
 CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
 APP_ROOT=""
 [ -n "$CMD_DIR" ] && APP_ROOT="$(cd "${CMD_DIR}/.." 2>/dev/null && pwd || true)"
+
+# --- 1. fnOS 应用目录（优先 TRIM_*，其次 target/var/home 软链，最后 /vol 扫描）---
 if [ -z "${TRIM_APPDEST:-}" ] && [ -n "$APP_ROOT" ] && [ -e "${APP_ROOT}/target" ]; then
   TRIM_APPDEST="$(readlink -f "${APP_ROOT}/target" 2>/dev/null || true)"
 fi
@@ -21,71 +26,203 @@ if [ -z "${TRIM_PKGHOME:-}" ]; then
   for _d in /vol*/@apphome/"${APPNAME}"; do [ -d "$_d" ] && TRIM_PKGHOME="$_d" && break; done
 fi
 unset _d
-: "${TRIM_APPDEST:?}" "${TRIM_PKGVAR:?}" "${TRIM_PKGHOME:?}"
+: "${TRIM_APPDEST:?TRIM_APPDEST is required (fnOS 未导出应用目录)}" \
+  "${TRIM_PKGVAR:?TRIM_PKGVAR is required (fnOS 未导出数据目录)}" \
+  "${TRIM_PKGHOME:?TRIM_PKGHOME is required (fnOS 未导出 home 目录)}"
+
 SERVER_DIR="${TRIM_APPDEST}/server"
+# AGKER_HOME 是「应用数据根」，服务端自己在下面建 data/ 与 logs/。
+# 不要再加一层 data：否则数据库会落到 $TRIM_PKGVAR/data/data/agker.db。
 DATA_DIR="${TRIM_PKGVAR}/data"
-# Older manual deployments used a flat var directory. Keep using the existing
-# location in place: never move/delete a live DB or silently create a second one.
-if [ -f "${TRIM_PKGVAR}/agker.db" ]; then
-  [ ! -f "${DATA_DIR}/agker.db" ] || { printf 'Conflicting flat and nested databases; refusing implicit migration\n' >&2; exit 1; }
-  DATA_DIR="$TRIM_PKGVAR"
-fi
 LOG_DIR="${TRIM_PKGVAR}/logs"
 LOG_FILE="${LOG_DIR}/agker.log"
 PORT_FILE="${TRIM_PKGVAR}/port"
 PID_FILE="${TRIM_PKGVAR}/agker.pid"
+NODE="${SERVER_DIR}/node/bin/node"
+NPM="${SERVER_DIR}/node/bin/npm"
+NPX="${SERVER_DIR}/node/bin/npx"
+SERVER_ENTRY="${SERVER_DIR}/agker-server.cjs"
+PUBLIC_DIR="${SERVER_DIR}/public"
+# MSYS/cygwin 下 /proc/<pid>/cmdline 与 ps 给的是 Windows 路径，
+# 这里预生成同一条目的 Windows 形式，用于「确实是本应用」的精确比对。
+EXPECTED_WIN=""
+if command -v cygpath >/dev/null 2>&1; then
+  EXPECTED_WIN="$(cygpath -m "$SERVER_ENTRY" 2>/dev/null || true)"
+fi
+
+matches_entry() {
+  case "$1" in
+    *"$SERVER_ENTRY"*) return 0 ;;
+  esac
+  if [ -n "$EXPECTED_WIN" ]; then
+    case "$1" in
+      *"$EXPECTED_WIN"*) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+# AGKER_HOME 在 MSYS 下会被转成 Windows 路径：比较前统一分隔符。
+matches_home() {
+  local actual expected expected_win
+  actual="$(printf '%s' "$1" | tr '\\' '/')"
+  expected="$(printf '%s' "$TRIM_PKGVAR" | tr '\\' '/')"
+  [ "$actual" = "$expected" ] && return 0
+  if command -v cygpath >/dev/null 2>&1; then
+    expected_win="$(cygpath -m "$TRIM_PKGVAR" 2>/dev/null | tr '\\' '/' || true)"
+    [ -n "$expected_win" ] && [ "$actual" = "$expected_win" ] && return 0
+  fi
+  return 1
+}
+
+# --- 2. 端口：launcher_port（向导）> 已保存端口 > 默认 4790 ---
 WEB_PORT="${launcher_port:-}"
 [ -z "$WEB_PORT" ] && [ -f "$PORT_FILE" ] && read -r WEB_PORT < "$PORT_FILE"
 WEB_PORT="${WEB_PORT:-4790}"
-[[ "$WEB_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$WEB_PORT >= 1 && 10#$WEB_PORT <= 65535 )) || { printf 'Web 端口必须为 1–65535\n' >&2; exit 1; }
+if ! printf '%s' "$WEB_PORT" | grep -Eq '^[0-9]{1,5}$' || [ "$((10#$WEB_PORT))" -lt 1 ] || [ "$((10#$WEB_PORT))" -gt 65535 ]; then
+  printf 'Web 端口必须是 1–65535 的整数，当前为「%s」\n' "$WEB_PORT" >&2
+  exit 1
+fi
 WEB_PORT="$((10#$WEB_PORT))"
+
+# --- 3. 运行环境（子进程与 npm 都靠这些变量，不要改成系统级配置）---
 export HOME="$TRIM_PKGHOME"
-export AGKER_HOME="$DATA_DIR"
+export AGKER_HOME="$TRIM_PKGVAR"
 export AGKER_PORT="$WEB_PORT"
 export AGKER_HOST="${AGKER_HOST:-0.0.0.0}"
-export AGKER_PUBLIC="${SERVER_DIR}/dist"
+export AGKER_PUBLIC="$PUBLIC_DIR"
+export AGKER_PACKAGED=1
+export AGKER_NODE="$NODE"
+export AGKER_NPM="$NPM"
+export AGKER_NPX="$NPX"
 export AGKER_NPM_GLOBAL="${DATA_DIR}/npm-global"
-export PATH="${AGKER_NPM_GLOBAL}/bin:${DATA_DIR}/node/bin:${SERVER_DIR}/node/bin:${SERVER_DIR}/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
-# npm invoked outside the installer must also survive application replacement.
 export npm_config_prefix="$AGKER_NPM_GLOBAL"
 export NPM_CONFIG_PREFIX="$AGKER_NPM_GLOBAL"
-export AGKER_NODE="${SERVER_DIR}/node/bin/node"
-export AGKER_NPM="${SERVER_DIR}/node/bin/npm"
-export AGKER_LIBATOMIC="${SERVER_DIR}/lib/libatomic.so.1"
-export LD_LIBRARY_PATH="${SERVER_DIR}/node/lib:${SERVER_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export LD_LIBRARY_PATH="${SERVER_DIR}/node/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}"
+export PATH="${AGKER_NPM_GLOBAL}/bin:${SERVER_DIR}/node/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
 prepare_runtime_dirs() {
-  # fnOS creates var/home around the callbacks and may hand them over as root first: create what
-  # is missing and let mkdir decide, instead of refusing a directory we are about to be given.
-  mkdir -p "$TRIM_PKGVAR" "$HOME" "$DATA_DIR" "$LOG_DIR" || return 1
+  # fnOS 可能先以 root 建目录再交给应用用户：只补建缺失项，不修改已存在目录的属主。
+  mkdir -p "$TRIM_PKGVAR" "$HOME" "$DATA_DIR" "$LOG_DIR" "$AGKER_NPM_GLOBAL" || return 1
 }
+
+# 只把「确实由本应用启动」的进程视为自己的：PID 复用、手工另起的 node 都不能被误杀。
 owned_pid() {
-  local pid exe expected
+  local pid args home_line
   [ -s "$PID_FILE" ] || return 1
   read -r pid < "$PID_FILE" || return 1
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s' "$pid" | grep -Eq '^[1-9][0-9]*$' || return 1
   kill -0 "$pid" 2>/dev/null || return 1
-  exe="$(readlink "/proc/$pid/exe" 2>/dev/null)" || return 1
-  expected="$(readlink -f "$SERVER_DIR/bin/agker")" || return 1
-  [[ "$exe" = "$expected" || "$exe" = "$expected (deleted)" ]] || return 1
-  # PID/exe alone is not sufficient: another instance may use a different home.
-  grep -zFxq "AGKER_HOME=$DATA_DIR" "/proc/$pid/environ" 2>/dev/null || return 1
-  printf '%s\n' "$pid"
+  if [ -r "/proc/${pid}/cmdline" ]; then
+    args="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+    matches_entry "$args" || return 1
+    if [ -r "/proc/${pid}/environ" ]; then
+      # 同一个二进制可能被别的 AGKER_HOME 启动：坏邻居不能被当成自己。
+      home_line="$(tr '\0' '\n' < "/proc/${pid}/environ" 2>/dev/null | sed -n 's/^AGKER_HOME=//p' | head -1)"
+      if matches_home "$home_line"; then
+        printf '%s\n' "$pid"
+        return 0
+      fi
+      return 1
+    fi
+    printf '%s\n' "$pid"
+    return 0
+  fi
+  # 没有 /proc 的环境（如 Git Bash/cygwin 自测）：用进程表比对命令行。
+  # 顺序：POSIX `ps -p -o args=` → `ps -ef`（第 2 列是 pid，含完整参数）→ MSYS 裸 `ps`
+  # （裸 ps 的 COMMAND 列会被截断到程序名，只作最后手段）。
+  if command -v ps >/dev/null 2>&1; then
+    args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+    if [ -z "$args" ]; then
+      args="$(ps -ef 2>/dev/null | awk -v p="$pid" '$2 == p { $1=$2=$3=$4=$5=$6=$7=""; sub(/^[ \t]+/, ""); print; exit }')"
+    fi
+    if [ -z "$args" ]; then
+      args="$(ps 2>/dev/null | awk -v p="$pid" '$1 == p { $1=$2=$3=$4=$5=$6=""; sub(/^[ \t]+/, ""); print; exit }')"
+    fi
+    if matches_entry "$args"; then
+      printf '%s\n' "$pid"
+      return 0
+    fi
+  fi
+  # 无法确认归属时**拒绝**动这个进程：宁可报错让人工处理，也不误杀无关服务。
+  return 1
 }
+
+http_ready() {
+  [ -x "$NODE" ] || return 1
+  "$NODE" -e '
+    const port = process.argv[1];
+    const timer = setTimeout(() => process.exit(1), 1500);
+    fetch("http://127.0.0.1:" + port + "/health")
+      .then((response) => response.json())
+      .then((body) => {
+        clearTimeout(timer);
+        process.exit(body && body.status === "ok" ? 0 : 1);
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        process.exit(1);
+      });
+  ' "$WEB_PORT" >/dev/null 2>&1
+}
+
 is_running() {
-  owned_pid >/dev/null && curl -fsS --max-time 1 "http://127.0.0.1:${WEB_PORT}/health" >/dev/null 2>&1
+  owned_pid >/dev/null 2>&1 && http_ready
 }
+
+stop_app() {
+  local pid
+  if ! pid="$(owned_pid)"; then
+    rm -f "$PID_FILE"
+    return 0
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+  for _i in 1 2 3 4 5 6 7 8 9 10; do owned_pid >/dev/null 2>&1 || break; sleep 1; done
+  owned_pid >/dev/null 2>&1 && kill -KILL "$pid" 2>/dev/null || true
+  for _i in 1 2 3 4 5; do owned_pid >/dev/null 2>&1 || break; sleep 1; done
+  if owned_pid >/dev/null 2>&1; then
+    printf 'Agker 进程未能停止（pid=%s）；请查看 %s\n' "$pid" "$LOG_FILE" >&2
+    return 1
+  fi
+  rm -f "$PID_FILE"
+}
+
+start_app() {
+  is_running && return 0
+  if owned_pid >/dev/null 2>&1; then
+    printf 'Agker 进程存在但 /health 未就绪；请用 restart，不要重复启动\n' >&2
+    return 1
+  fi
+  prepare_runtime_dirs || return 1
+  [ -x "$NODE" ] || { printf '内置 Node 缺失或不可执行：%s\n' "$NODE" >&2; return 1; }
+  [ -f "$SERVER_ENTRY" ] || { printf '服务端产物缺失：%s\n' "$SERVER_ENTRY" >&2; return 1; }
+  (
+    cd "$SERVER_DIR" || exit 1
+    exec nohup "$NODE" "$SERVER_ENTRY" >>"$LOG_FILE" 2>&1
+  ) &
+  echo $! >"$PID_FILE"
+  for _i in $(seq 1 30); do
+    if is_running; then
+      printf '%s\n' "$WEB_PORT" >"$PORT_FILE"
+      set_entry || true
+      return 0
+    fi
+    sleep 1
+  done
+  printf 'Agker 启动失败；最后 20 行日志：\n' >&2
+  tail -n 20 "$LOG_FILE" >&2 2>/dev/null || true
+  stop_app || true
+  return 1
+}
+
+# ui/config 里的端口必须跟实际监听端口一致，否则应用中心点开是空白页。
 set_entry() {
-  local version entry temporary
+  local entry temporary
   entry="${TRIM_APPDEST}/ui/config"
-  read -r version < "$SERVER_DIR/ASSET_STAMP"
-  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?-[0-9a-f]{16}$ ]] || return 1
+  [ -f "$entry" ] || return 0
   temporary="$(mktemp "${entry}.XXXXXXXX")" || return 1
-  # Keep the iframe document URL versioned as well as its JS/CSS imports.
-  # This staged config has one app entry, with quoted numeric port and URL.
-  if sed -E -e "s#\"port\": \"[0-9]+\"#\"port\": \"$WEB_PORT\"#" \
-      -e "s#\"url\": \"/[^\"]*\"#\"url\": \"/?v=$version\"#" "$entry" > "$temporary"; then
+  if sed -E "s/\"port\": \"[0-9]+\"/\"port\": \"$WEB_PORT\"/" "$entry" >"$temporary"; then
     chmod 644 "$temporary"
     mv -f -- "$temporary" "$entry"
   else
@@ -93,34 +230,20 @@ set_entry() {
     return 1
   fi
 }
-stop_app() {
-  local pid
-  if ! pid="$(owned_pid)"; then
-    # A stale PID must never authorize killing an unrelated service.
-    rm -f "$PID_FILE"
-    return 0
-  fi
-  kill -TERM "$pid" 2>/dev/null || true
-  for _i in 1 2 3 4 5 6 7 8 9 10; do owned_pid >/dev/null || break; sleep 1; done
-  owned_pid >/dev/null && kill -KILL "$pid" 2>/dev/null || true
-  for _i in 1 2 3 4 5; do owned_pid >/dev/null || break; sleep 1; done
-  if owned_pid >/dev/null; then printf 'Owned gateway did not stop\n' >&2; return 1; fi
-  rm -f "$PID_FILE"
-}
+
+# 升级前留一份一致的 SQLite 快照（含 WAL/SHM）：只备份，不自动回滚 schema。
 backup_upgrade_db() (
-  # Stop first so copying SQLite plus rollback/WAL sidecars is a consistent set.
-  # Never roll a schema back automatically: retain this copy for explicit recovery.
   [ -f "$DATA_DIR/agker.db" ] || return 0
-  # Use the same advisory lock as the gateway: a missing/stale PID file must
-  # not turn an active database into an unsafe filesystem copy.
-  exec 9>"$DATA_DIR/.gateway.lock"
-  flock -n 9 || { printf 'Database still owned by a gateway; upgrade aborted\n' >&2; return 1; }
   local backup source
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$DATA_DIR/.agker.lock"
+    flock -n 9 || { printf '数据库仍被其他进程占用，升级中止\n' >&2; return 1; }
+  fi
   mkdir -p "$TRIM_PKGVAR/upgrade-backups"
   backup="$(mktemp -d "$TRIM_PKGVAR/upgrade-backups/pre-upgrade-XXXXXXXX")"
   for source in "$DATA_DIR/agker.db" "$DATA_DIR/agker.db-wal" "$DATA_DIR/agker.db-shm" "$DATA_DIR/agker.db-journal" "$PORT_FILE"; do
     [ ! -f "$source" ] || cp -p -- "$source" "$backup/"
   done
-  printf '%s\n' "$DATA_DIR" > "$backup/source-directory"
-  printf 'Pre-upgrade database copy retained at %s\n' "$backup"
+  printf '%s\n' "$DATA_DIR" >"$backup/source-directory"
+  printf '升级前数据快照：%s\n' "$backup"
 )

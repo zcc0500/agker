@@ -1,0 +1,32 @@
+{
+  "name": "agker",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Agker v3 — fnOS 自托管多智能体工作台（Node.js 22 + TypeScript 全栈）",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "ws": "8.23.2"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/ws": "8.18.2",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
+    "verify": "node scripts/verify.mjs",
+    "smoke:db": "node scripts/smoke-db-paths.mjs",
+    "smoke:server": "node scripts/smoke-server.mjs",
+    "self-test:package": "node scripts/self-test-package-check.mjs",
+    "lifecycle": "bash scripts/lifecycle-test.sh",
+    "package:check": "node scripts/package-check.mjs",
+    "start": "node build/server/agker-server.cjs"
+  }
+}

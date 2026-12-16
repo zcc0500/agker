@@ -1,21 +1,29 @@
 #!/bin/bash
+# fnOS 应用生命周期入口：main start|stop|restart|status
 source "$(dirname "$0")/common"
-start_app() {
-  is_running && return 0
-  if owned_pid >/dev/null; then
-    printf 'Gateway PID is alive but unhealthy; use restart, not a second start\n' >&2
-    return 1
-  fi
-  prepare_runtime_dirs || return 1
-  ( cd "$SERVER_DIR" && exec nohup "$SERVER_DIR/bin/agker" serve >> "$LOG_FILE" 2>&1 ) & echo $! > "$PID_FILE"
-  for _i in $(seq 1 20); do is_running && { printf '%s\n' "$WEB_PORT" > "$PORT_FILE"; set_entry; return 0; }; sleep 1; done
-  printf 'Agker 启动失败，详见 %s\n' "$LOG_FILE" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
-  stop_app; return 1
-}
+
 case "${1:-start}" in
-  start) start_app ;;
-  stop) stop_app ;;
-  restart) stop_app; sleep 1; start_app ;;
-  status) if is_running; then echo running; exit 0; else echo stopped; exit 3; fi ;;
-  *) echo "usage: main start|stop|restart|status" >&2; exit 2 ;;
+  start)
+    start_app
+    ;;
+  stop)
+    stop_app
+    ;;
+  restart)
+    stop_app
+    sleep 1
+    start_app
+    ;;
+  status)
+    if is_running; then
+      printf 'running %s\n' "$WEB_PORT"
+      exit 0
+    fi
+    printf 'stopped\n'
+    exit 3
+    ;;
+  *)
+    printf 'usage: main start|stop|restart|status\n' >&2
+    exit 2
+    ;;
 esac

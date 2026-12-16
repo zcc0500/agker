@@ -1,11 +1,11 @@
 appname               = agker
 display_name          = Agker
-desc                  = 多智能体工作台（Rust 版）：会话、任务看板、团队群聊、Agent 一键接入
+desc                  = 多智能体工作台（Node.js 22 版）：会话、任务看板、团队协作、Agent 一键接入
 maintainer            = ClaudeCode
-maintainer_url        = https://github.com/zcc050/agker
+maintainer_url        = https://github.com/zcc0500/agker
 distributor           = ClaudeCode
-distributor_url       = https://github.com/zcc050/agker
-version               = 0.1.8-1
+distributor_url       = https://github.com/zcc0500/agker
+version               = 0.2.0-1
 platform              = x86
 source                = thirdparty
 os_min_version        = 1.0.0

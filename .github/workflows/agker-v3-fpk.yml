@@ -1,0 +1,183 @@
+name: agker v3
+# 顺序：syntax → unit（Linux，Node 22.24.0）→ fpk（Debian 12，含包检查与生命周期）。
+# fail-closed：前置任何一步失败都不会产出正常包；只读权限，不读 secrets，不发布 Release。
+on:
+  push:
+    branches:
+      - 'antumi/**'
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agker-v3-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22.24.0'
+  NODE_SHA256: d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
+  FPK_VERSION: 0.2.0-1
+  FNPACK_VERSION: '1.3.3'
+  FNPACK_SHA256: 1464d6aa9b995ebecb263c5ec60f0f4a7cbf45e0ce887836755fd65abd647d1e
+
+jobs:
+  syntax:
+    name: syntax (bash / node --check / json / fpk 布局)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: bash 语法检查（生命周期钩子与脚本）
+        run: |
+          set -euo pipefail
+          fail=0
+          for file in fpk/src/cmd/* scripts/*.sh fpk/build.sh; do
+            [ -f "$file" ] || continue
+            if bash -n "$file"; then
+              echo "ok   $file"
+            else
+              echo "FAIL $file"
+              fail=1
+            fi
+          done
+          exit "$fail"
+      - name: node 语法检查
+        run: |
+          set -euo pipefail
+          for file in scripts/*.mjs scripts/lib/*.mjs; do
+            node --check "$file" && echo "ok   $file"
+          done
+      - name: fpk 配置与向导 JSON 合法
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            for (const file of ["fpk/src/config/privilege", "fpk/src/config/resource", "fpk/src/app/ui/config", "fpk/src/wizard/install", "fpk/src/wizard/config"]) {
+              const text = fs.readFileSync(file, "utf8");
+              JSON.parse(text);
+              console.log("ok  ", file);
+            }
+            const manifest = fs.readFileSync("fpk/src/manifest", "utf8");
+            const versions = [...manifest.matchAll(/^version\s*=\s*(\S+)\s*$/gm)].map((m) => m[1]);
+            if (versions.length !== 1) throw new Error("manifest 必须只有一个 version");
+            console.log("ok   manifest version", versions[0]);
+          '
+      - name: 禁止提交的文件（密钥/数据库/签名私钥）
+        run: |
+          set -euo pipefail
+          bad="$(git ls-files | grep -E '(^|/)(\.env($|\.)|[^/]*\.(pem|key|p12|pfx)$|id_rsa.*|credentials[^/]*\.json|[^/]*\.(db|sqlite3?)(-(wal|shm|journal))?)$' || true)"
+          if [ -n "$bad" ]; then
+            echo "仓库中出现禁止提交的文件："
+            echo "$bad"
+            exit 1
+          fi
+          echo "ok：没有密钥/数据库/签名私钥"
+
+  unit:
+    name: unit + build (node ${{ env.NODE_VERSION }})
+    needs: syntax
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - run: node scripts/smoke-db-paths.mjs
+      - run: node scripts/smoke-server.mjs
+      - run: node scripts/self-test-package-check.mjs
+      - name: 上传单元测试与冒烟日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agker-v3-unit-${{ github.run_id }}
+          path: build/package-check-self-test.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  fpk:
+    name: fpk (debian 12: build + 包检查 + 生命周期)
+    needs: unit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Debian 12 容器内构建、检查、生命周期测试
+        run: |
+          set -euo pipefail
+          mkdir -p deliver ci-artifacts
+          docker run --rm \
+            -v "$PWD":/work -w /work \
+            -e FPK_VERSION="$FPK_VERSION" \
+            -e NODE_VERSION="$NODE_VERSION" \
+            -e NODE_SHA256="$NODE_SHA256" \
+            -e FNPACK_VERSION="$FNPACK_VERSION" \
+            -e FNPACK_SHA256="$FNPACK_SHA256" \
+            debian:12 bash /work/scripts/ci-fpk-debian12.sh 2>&1 | tee ci-artifacts/debian12-build.log
+      - name: 产物与身份记录
+        if: success()
+        run: |
+          set -euo pipefail
+          ls -l deliver
+          cp deliver/fpk-identity.txt ci-artifacts/ || true
+          sha256sum deliver/*.fpk | tee ci-artifacts/sha256.txt
+      - name: 上传 FPK（仅构建成功时）
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agker-v3-fpk-${{ github.run_id }}
+          path: |
+            deliver/*.fpk
+            deliver/*.sha256
+            deliver/fpk-identity.txt
+            ci-artifacts/sha256.txt
+          retention-days: 14
+      - name: 上传失败日志（fail-closed 时不产出正常包）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agker-v3-fpk-failure-${{ github.run_id }}
+          path: ci-artifacts/
+          if-no-files-found: warn
+          retention-days: 7
+
+  e2e:
+    name: browser e2e (前端就绪后启用)
+    needs: unit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - id: suite
+        name: 检查 e2e 套件是否存在
+        run: |
+          if [ -d tests/e2e ] && [ -n "$(ls -A tests/e2e 2>/dev/null)" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=e2e 未接入::tests/e2e 还不存在（前端工单交付后自动启用）。本 job 不会伪造通过：没有套件就不执行。"
+          fi
+      - if: steps.suite.outputs.present == 'true'
+        run: npm ci --no-audit --no-fund && npm run e2e
+      - if: steps.suite.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agker-v3-e2e-${{ github.run_id }}
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: warn
+          retention-days: 14
