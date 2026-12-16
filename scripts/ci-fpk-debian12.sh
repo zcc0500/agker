@@ -7,6 +7,13 @@ VERSION="${PKG_VERSION:?PKG_VERSION is required}"
 : "${FNPACK_VERSION:?FNPACK_VERSION is required}"
 : "${FNPACK_SHA256:?FNPACK_SHA256 is required}"
 : "${NODE_RUNTIME_VERSION:?NODE_RUNTIME_VERSION is required}"
+: "${NODE_RUNTIME_SHA256:?NODE_RUNTIME_SHA256 is required}"
+for checksum in FNPACK_SHA256 NODE_RUNTIME_SHA256; do
+  if [[ ! "${!checksum}" =~ ^[0-9a-f]{64}$ ]]; then
+    printf '%s must be a lowercase SHA256 digest\n' "$checksum" >&2
+    exit 2
+  fi
+done
 TOOLCHAIN="${AGKER_RUST_TOOLCHAIN:-1.100.1}"
 export DEBIAN_FRONTEND=noninteractive
 
@@ -48,6 +55,7 @@ TARBALL="node-v$NODE_RUNTIME_VERSION-linux-x64.tar.xz"
 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$BASE/SHASUMS256.txt" -o /opt/agker-ci/SHASUMS256.txt
 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$BASE/$TARBALL" -o "/opt/agker-ci/$TARBALL"
 ( cd /opt/agker-ci && grep " $TARBALL\$" SHASUMS256.txt > node.sha256 && sha256sum -c node.sha256 )
+printf '%s  %s\n' "$NODE_RUNTIME_SHA256" "/opt/agker-ci/$TARBALL" | sha256sum -c -
 RUNTIME=/opt/agker-ci/node
 mkdir -p "$RUNTIME"
 tar -xJf "/opt/agker-ci/$TARBALL" -C "$RUNTIME" --strip-components=1

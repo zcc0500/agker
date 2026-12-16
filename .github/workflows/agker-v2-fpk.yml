@@ -23,19 +23,46 @@ defaults:
 
 env:
   AGKER_RUST_TOOLCHAIN: '1.100.1'
-  AGKER_NODE_VERSION: '22'
+  AGKER_NODE_VERSION: '22.24.0'
   PLAYWRIGHT_VERSION: '1.65.2'
-  # 固定版本 + 官方 SHA256（本地实测下载 4,960,440 字节后计算）。
+  # 固定官方 URL 的下载字节摘要（非官方签名）；见 docs/37-v2-fpk-ci-fallback.md。
   FNPACK_VERSION: '1.3.3'
   FNPACK_SHA256: '1464d6aa9b995ebecb263c5ec60f0f4a7cbf45e0ce887836755fd65abd647d1e'
   # 打包进 FPK 的官方 Node 运行时版本；SHASUMS256.txt 同源校验。
   NODE_RUNTIME_VERSION: '22.24.0'
+  NODE_RUNTIME_SHA256: 'd97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2'
+  ACTIONLINT_VERSION: '1.7.7'
+  ACTIONLINT_SHA256: '023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757'
   PKG_VERSION: '0.1.11-2'
   ARTIFACT_DIR: ${{ github.workspace }}/ci-artifacts
 
 jobs:
+  syntax:
+    name: Workflow YAML and Bash syntax (no build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install checksum-pinned actionlint
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="$RUNNER_TEMP/agker-syntax"
+          mkdir -p "$TOOLS_DIR"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o "$TOOLS_DIR/actionlint.tar.gz"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$TOOLS_DIR/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$TOOLS_DIR/actionlint.tar.gz" -C "$TOOLS_DIR" actionlint
+          echo "$TOOLS_DIR" >> "$GITHUB_PATH"
+      - name: Validate workflow and packaging scripts
+        run: bash scripts/check-ci-syntax.sh
+
   gates:
     name: Linux gates (verify.sh + browser + cancel/process-group)
+    needs: syntax
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -80,7 +107,7 @@ jobs:
       - name: Set up Node 22
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: ${{ env.AGKER_NODE_VERSION }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -133,7 +160,7 @@ jobs:
           code=${PIPESTATUS[0]}
           set -e
           printf 'verify.sh exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/verify.log"
-          echo "VERIFY_EXIT=$code" >> "$GITHUB_ENV"
+          exit "$code"
         timeout-minutes: 60
 
       - name: Run Unix-only cancellation and process-group tests
@@ -141,13 +168,16 @@ jobs:
           set -euo pipefail
           mkdir -p "$ARTIFACT_DIR"
           set +e
-          {
-            cargo test --locked -p agker-web cancellation_tests -- --nocapture
-            cargo test --locked -p agker-agents -- --nocapture
-          } 2>&1 | tee "$ARTIFACT_DIR/cancel-tests.log"
+          (
+            status=0
+            cargo test --locked -p agker-web cancellation_tests -- --nocapture || status=1
+            cargo test --locked -p agker-agents -- --nocapture || status=1
+            exit "$status"
+          ) 2>&1 | tee "$ARTIFACT_DIR/cancel-tests.log"
           code=${PIPESTATUS[0]}
           set -e
           printf 'cancel tests exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/cancel-tests.log"
+          exit "$code"
         timeout-minutes: 30
 
       - name: Run scripts/test-browser.sh
@@ -165,6 +195,7 @@ jobs:
           code=${PIPESTATUS[0]}
           set -e
           printf 'test-browser.sh exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/browser-gates.log"
+          exit "$code"
         timeout-minutes: 60
 
       - name: Run chat.stop UI regression
@@ -183,6 +214,7 @@ jobs:
           code=${PIPESTATUS[0]}
           set -e
           printf 'chat-stop-ui exit=%s\n' "$code" | tee -a "$ARTIFACT_DIR/chat-stop-ui.log"
+          exit "$code"
         timeout-minutes: 30
 
       - name: Upload gate logs and browser artifacts
@@ -205,7 +237,7 @@ jobs:
   fpk:
     name: Build unsigned FPK (Debian 12, fnpack 1.3.3, Node 22.24.0)
     needs: gates
-    if: always() && !cancelled()
+    # Fail closed: no package when syntax or Linux gates fail.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -230,7 +262,7 @@ jobs:
             -v "$GITHUB_WORKSPACE":/work \
             -w /work \
             -e PKG_VERSION -e FNPACK_VERSION -e FNPACK_SHA256 \
-            -e NODE_RUNTIME_VERSION -e AGKER_RUST_TOOLCHAIN \
+            -e NODE_RUNTIME_VERSION -e NODE_RUNTIME_SHA256 -e AGKER_RUST_TOOLCHAIN \
             debian:12 bash -c 'bash /work/scripts/ci-fpk-debian12.sh' \
             2>&1 | tee "$ARTIFACT_DIR/fpk-build.log"
           code=${PIPESTATUS[0]}
@@ -245,13 +277,14 @@ jobs:
           set -euo pipefail
           sudo chown -R "$(id -u):$(id -g)" deliver target ci-artifacts || true
 
-      - name: Record FPK identity and enforce the fnOS glibc floor
+      - name: Record FPK identity and enforce the fnOS glibc ceiling
         run: |
           set -euo pipefail
           PKG="$GITHUB_WORKSPACE/deliver/agker-$PKG_VERSION-x86.fpk"
           [ -f "$PKG" ] || { printf 'missing package: %s\n' "$PKG"; exit 1; }
           max_glibc="$(objdump -T "$GITHUB_WORKSPACE/target/release/agker" \
             | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1 | sed 's/GLIBC_//')"
+          [ -n "$max_glibc" ] || { echo "No GLIBC version symbols found" >&2; exit 1; }
           {
             printf 'commit: %s\n' "$GITHUB_SHA"
             printf 'workflow_run: %s\n' "$GITHUB_RUN_ID"
@@ -273,14 +306,23 @@ jobs:
         timeout-minutes: 10
 
       - name: Upload unsigned FPK + evidence
-        if: always()
+        # Upload a usable package only after all checks above succeeded.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agker-v2-fpk-${{ github.run_id }}
           path: |
-            deliver/agker-*-x86.fpk
-            deliver/agker-*-x86.fpk.sha256
+            deliver/agker-${{ env.PKG_VERSION }}-x86.fpk
+            deliver/agker-${{ env.PKG_VERSION }}-x86.fpk.sha256
             ci-artifacts/fpk-identity.txt
             ci-artifacts/fpk-build.log
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload FPK build log even on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agker-v2-fpk-failure-${{ github.run_id }}
+          path: ci-artifacts/fpk-build.log
           if-no-files-found: warn
           retention-days: 14
