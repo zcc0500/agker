@@ -12,6 +12,7 @@ import { openDatabase } from '../db/database.js';
 import { migrate } from '../db/migrations.js';
 import { createLogger } from '../log.js';
 import { startServer, type AgkerServer } from './server.js';
+import type { ChatAdapter } from '../chat/runtime.js';
 
 interface Harness {
   server: AgkerServer;
@@ -26,6 +27,7 @@ interface Harness {
 interface HarnessOptions {
   publicDir?: 'none' | 'files';
   accessToken?: string | null;
+  chatAdapter?: ChatAdapter;
 }
 
 const logLines: string[] = [];
@@ -63,7 +65,7 @@ async function withServer(options: HarnessOptions, fn: (harness: Harness) => Pro
   const logger = createLogger({ level: 'debug', logDir: null, sink: (line) => logLines.push(line) });
   const start = async (connection = openDatabase({ file: config.dbFile })) => {
     migrate(connection);
-    const instance = await startServer({ config, logger, db: connection, accessToken: options.accessToken ?? null });
+    const instance = await startServer({ config, logger, db: connection, accessToken: options.accessToken ?? null, ...(options.chatAdapter ? { chatAdapter: options.chatAdapter } : {}) });
     return { server: instance, base: instance.url, db: connection };
   };
   let current = await start(db);
@@ -92,7 +94,7 @@ test('GET /health：开放、真实反映数据库与迁移状态', async () => 
     assert.equal(body['protocol'], 2);
     assert.equal(body['db'].journalMode, 'wal');
     assert.equal(body['db'].foreignKeys, true);
-    assert.equal(body['db'].schema.current, 3, '启动时应已完成迁移');
+    assert.equal(body['db'].schema.current, 5, '启动时应已完成迁移');
     assert.equal(body['db'].schema.pending, 0);
     assert.equal(body['staticAssets'], 'builtin-placeholder');
     assert.ok(typeof body['uptimeMs'] === 'number');
@@ -172,6 +174,86 @@ test('M1 RPC：首启设口令、登录、设置保存回读、幂等冲突与 C
     const persistedBody=await persisted.json() as Record<string,any>;
     assert.equal(persistedBody.result.items['appearance.theme'].value,'dark','同一临时数据目录重启后设置应仍可读');
     assert.equal(persistedBody.result.items['appearance.theme'].revision,1);
+  });
+});
+
+test('M3 真实 HTTP+WS：会话流式消息、队列停止状态、游标补发与重启恢复', async () => {
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const adapter: ChatAdapter = async ({ text, signal, onText, onTool }) => {
+    started(); onText(`部分:${text}`); onTool('fake-tool', 'running');
+    await Promise.race([gate, new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))]);
+    if (!signal.aborted) onText(':结束');
+  };
+  await withServer({ publicDir: 'none', chatAdapter: adapter }, async ({ base, db, restart }) => {
+    const call = async (method: string, params: Record<string, unknown> = {}, key: string = crypto.randomUUID()) => {
+      const response = await fetch(`${base}/api/rpc`, { method: 'POST', headers: { 'content-type': 'application/json', host: new URL(base).host, origin: new URL(base).origin }, body: JSON.stringify({ id: crypto.randomUUID(), protocol: 2, method, params, idempotencyKey: key }) });
+      return await response.json() as Record<string, any>;
+    };
+    const password = await call('auth.password.set', { password: 'm3-chat-test-strong' }, 'm3-password-key');
+    assert.equal(password.ok, true, JSON.stringify(password));
+    const loginResponse = await fetch(`${base}/api/rpc`, { method: 'POST', headers: { 'content-type': 'application/json', origin: new URL(base).origin }, body: JSON.stringify({ id: crypto.randomUUID(), protocol: 2, method: 'auth.login', params: { password: 'm3-chat-test-strong' }, idempotencyKey: 'm3-login-key' }) });
+    const login = await loginResponse.json() as Record<string, any>;
+    const cookie = (loginResponse.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    const csrf = String(login.result.csrfToken);
+    const authCall = async (method: string, params: Record<string, unknown> = {}, key: string = crypto.randomUUID()) => {
+      const response = await fetch(`${base}/api/rpc`, { method: 'POST', headers: { 'content-type': 'application/json', cookie, origin: new URL(base).origin, 'x-agker-csrf': csrf }, body: JSON.stringify({ id: crypto.randomUUID(), protocol: 2, method, params, idempotencyKey: key }) });
+      return await response.json() as Record<string, any>;
+    };
+    const ts = new Date().toISOString(), providerId = crypto.randomUUID();
+    db.prepare("INSERT INTO model_providers(id,name,kind,base_url,enabled,created_at,updated_at) VALUES(?,?,'openai-chat','http://127.0.0.1:1/v1',1,?,?)").run(providerId, 'fake-route', ts, ts);
+    db.prepare("INSERT INTO provider_secrets(provider_id,field,cipher,iv,tag,key_version,updated_at) VALUES(?,'apiKey',x'00',x'00',x'00',1,?)").run(providerId, ts);
+    db.prepare("INSERT INTO agent_routes(agent_id,provider_id,model_id,source,revision,updated_at) VALUES('claude',?,'fake-model','manual',7,?)").run(providerId, ts);
+    db.prepare("UPDATE agents SET cli_path='fake-cli',ready_state='installed' WHERE id='claude'").run();
+    const created = await authCall('chat.create', { agent: 'claude', title: 'M3 integration' }, 'm3-create-chat');
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const id = String(created.result.id);
+    const socket = new WebSocket(`${base.replace('http://', 'ws://')}/ws`, { headers: { cookie }, origin: new URL(base).origin });
+    const frames: Array<Record<string, any>> = [];
+    socket.on('message', (raw) => frames.push(JSON.parse(String(raw)) as Record<string, any>));
+    await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject); });
+    socket.send(JSON.stringify({ type: 'hello', protocol: 2, since: 0, topics: [`conversation:${id}`] }));
+    const send = await authCall('chat.send', { id, text: 'first message' }, 'm3-send-one');
+    assert.equal(send.ok, true, JSON.stringify(send));
+    await entered;
+    const queued = await authCall('chat.queue', { id, text: 'queued message' }, 'm3-queue-one');
+    assert.equal(queued.result.state, 'queued');
+    const stopping = await authCall('chat.stop', { id }, 'm3-stop-one');
+    assert.equal(stopping.result.state, 'stopRequested');
+    for (let i = 0; i < 100 && !frames.some((frame) => frame.name === 'chat.run.state' && frame.payload?.state === 'stopped'); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(frames.some((frame) => frame.name === 'chat.item.delta' && frame.payload.delta === '部分:first message'));
+    assert.ok(frames.some((frame) => frame.name === 'chat.run.state' && frame.payload?.state === 'stopRequested'));
+    assert.ok(frames.some((frame) => frame.name === 'chat.run.state' && frame.payload?.state === 'stopped'));
+    assert.ok(frames.some((frame) => frame.name === 'chat.item.appended' && frame.payload?.item?.kind === 'tool'));
+    const subscribed = await authCall('chat.subscribe', { id, since: 0 });
+    assert.equal(subscribed.ok, true);
+    assert.ok(subscribed.result.events.some((event: Record<string, any>) => event.name === 'chat.item.delta'));
+    const snapshot = await authCall('chat.get', { id });
+    assert.equal(snapshot.result.items.find((item: Record<string, any>) => item.kind === 'user').body.text, 'first message');
+    assert.equal(snapshot.result.queue[0].state, 'queued');
+    socket.close();
+    db.prepare('DELETE FROM events').run();
+    const resyncSocket = new WebSocket(`${base.replace('http://', 'ws://')}/ws`, { headers: { cookie }, origin: new URL(base).origin });
+    const resyncFrame = await new Promise<Record<string, any>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('等待 WS resync 帧超时')), 10_000);
+      resyncSocket.on('message', (raw) => { const frame = JSON.parse(String(raw)) as Record<string, any>; if (frame.type === 'resync-required') { clearTimeout(timer); resolve(frame); } });
+      resyncSocket.once('error', reject);
+      resyncSocket.once('open', () => resyncSocket.send(JSON.stringify({ type: 'hello', protocol: 2, since: 0, topics: [`conversation:${id}`] })));
+    });
+    assert.equal(resyncFrame.reason, 'window-exceeded');
+    assert.equal(resyncFrame.snapshot, 'chat.get');
+    resyncSocket.close();
+    const runId = String(send.result.runId);
+    db.prepare("UPDATE chat_runs SET state='running',ended_at=NULL WHERE id=?").run(runId);
+    const restarted = await restart();
+    const recovery = await fetch(`${restarted.base}/api/rpc`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: crypto.randomUUID(), protocol: 2, method: 'system.hello', params: {} }) });
+    assert.equal(recovery.status, 200);
+    assert.equal(restarted.db.prepare('SELECT state FROM chat_runs WHERE id=?').get(runId)?.state, 'failed');
+    assert.equal(restarted.db.prepare('SELECT state FROM chat_queue WHERE id=?').get(queued.result.queueId)?.state, 'held');
+    assert.equal(restarted.db.prepare("SELECT COUNT(*) AS n FROM chat_items WHERE conversation_id=?").get(id)?.n, 3);
+    release();
   });
 });
 

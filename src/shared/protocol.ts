@@ -35,16 +35,17 @@ export interface EventFrame {
 }
 
 export type ServerFrame = ServerReadyFrame | PongFrame | ErrorFrame | EventFrame | {
-  type: 'resync-required'; protocol: number; reason: 'window-exceeded'; snapshot: 'settings.get';
+  type: 'resync-required'; protocol: number; reason: 'window-exceeded'; snapshot: 'chat.get';
 };
 
-export type ClientFrame = { type: 'ping' } | { type: 'hello'; protocol: number; since?: number; topics?: string[] };
+export type ClientFrame = { type: 'ping' } | { type: 'unsubscribe'; topics: string[] } | { type: 'hello'; protocol: number; since?: number; topics?: string[] };
 
 /** 未知帧或不合规游标一律拒绝，避免客户端误以为订阅成功。 */
 export function isClientFrame(value: unknown): value is ClientFrame {
   if (typeof value !== 'object' || value === null) return false;
   const frame = value as { type?: unknown; protocol?: unknown; since?: unknown; topics?: unknown };
   if (frame.type === 'ping') return true;
+  if (frame.type === 'unsubscribe') return Array.isArray(frame.topics) && frame.topics.every((topic) => typeof topic === 'string');
   return frame.type === 'hello' && frame.protocol === PROTOCOL_VERSION &&
     (frame.since === undefined || (Number.isSafeInteger(frame.since) && Number(frame.since) >= 0)) &&
     (frame.topics === undefined || (Array.isArray(frame.topics) && frame.topics.every((topic) => typeof topic === 'string')));

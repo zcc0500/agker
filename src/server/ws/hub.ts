@@ -25,6 +25,9 @@ export interface EventHubOptions {
 interface TrackedSocket extends WebSocket {
   isAlive?: boolean;
   sessionId?: string;
+  topics?: Set<string>;
+  subscribed?: boolean;
+  lastSeq?: number;
 }
 
 export class EventHub {
@@ -77,8 +80,9 @@ export class EventHub {
     const text = JSON.stringify(frame);
     let sent = 0;
     for (const client of this.#clients) {
-      if (client.readyState === WebSocket.OPEN) {
+      if (client.readyState === WebSocket.OPEN && (!('topic' in frame) || (client.subscribed === true && (client.topics?.size === 0 || client.topics?.has(String(frame['topic'])))))) {
         client.send(text);
+        if ('seq' in frame) client.lastSeq = Math.max(client.lastSeq ?? 0, Number(frame['seq']));
         sent += 1;
       }
     }
@@ -144,20 +148,30 @@ export class EventHub {
         return;
       }
       if (parsed.type === 'hello') {
+        if (parsed.protocol !== PROTOCOL_VERSION) {
+          socket.send(JSON.stringify({ type: 'error', payload: { code: 'AGKER_PROTOCOL_MISMATCH', message: '客户端协议版本与服务端不匹配', hint: '刷新页面或升级客户端。' } } satisfies ServerFrame));
+          return;
+        }
         const earliest = Number((this.#db.prepare('SELECT MIN(seq) AS n FROM events').get() as { n: number | null }).n ?? 0);
-        const latest = Number((this.#db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM events').get() as { n: number }).n);
+        const latest = Number((this.#db.prepare("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'),0) AS n").get() as { n: number }).n);
         const since = parsed.since ?? 0;
-        if (earliest > 0 && since < earliest - 1) {
-          socket.send(JSON.stringify({ type: 'resync-required', protocol: PROTOCOL_VERSION, reason: 'window-exceeded', snapshot: 'settings.get' } satisfies ServerFrame));
+        if ((earliest > 0 && since < earliest - 1) || (earliest === 0 && since < latest)) {
+          socket.send(JSON.stringify({ type: 'resync-required', protocol: PROTOCOL_VERSION, reason: 'window-exceeded', snapshot: 'chat.get' } satisfies ServerFrame));
           return;
         }
         const topicSet = new Set(parsed.topics ?? []);
+        socket.topics = topicSet;
         const rows = this.#db.prepare('SELECT seq,created_at,name,aggregate_kind,aggregate_id,aggregate_seq,epoch,topic,payload_json FROM events WHERE seq>? ORDER BY seq LIMIT ?').all(since, this.#window) as Array<Record<string, unknown>>;
         for (const row of rows) {
           if (topicSet.size > 0 && !topicSet.has(String(row.topic))) continue;
           socket.send(JSON.stringify({ type: 'event', protocol: PROTOCOL_VERSION, seq: Number(row.seq), at: String(row.created_at), name: String(row.name), aggregate: {kind:String(row.aggregate_kind),id:String(row.aggregate_id)}, aggregateSeq:Number(row.aggregate_seq), epoch:Number(row.epoch), topic:String(row.topic), payload:JSON.parse(String(row.payload_json)) }));
         }
-        if (rows.length === this.#window && Number(rows[rows.length-1]?.seq) < latest) socket.send(JSON.stringify({ type:'error', payload:{code:'WS_RESYNC_REQUIRED',message:'事件补齐窗口已满，请使用最新游标重新同步'} } satisfies ServerFrame));
+        if (rows.length === this.#window && Number(rows[rows.length-1]?.seq) < latest) { socket.send(JSON.stringify({ type: 'resync-required', protocol: PROTOCOL_VERSION, reason: 'window-exceeded', snapshot: 'chat.get' } satisfies ServerFrame)); return; }
+        socket.lastSeq = latest;
+        socket.subscribed = true;
+      }
+      if (parsed.type === 'unsubscribe') {
+        for (const topic of parsed.topics) socket.topics?.delete(topic);
       }
     });
 

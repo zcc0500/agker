@@ -3,8 +3,8 @@
 > 状态标注同 `06`：**现状** = 已在迁移里；**提案** = 待实现，字段未定稿前不进迁移。
 > 基座原则不变：**不预埋未定型业务表**（`docs/v3/02-data-model.md` §「表清单」），每个领域自己加迁移并在 `02` 登记。
 >
-> 一句话：本文件是「表怎么建、事务怎么切、索引怎么给」的施工图，不是已建成的库。
-> 现状只有 `schema_migrations` + `app_meta` 两张表（`src/server/db/migrations/001_init.ts`）。
+> 一句话：本文件是「表怎么建、事务怎么切、索引怎么给」的施工图；标注为现状的表已由迁移创建。
+> 当前现状包括基础表、M1/M2 表与 `007_conversations` / `008_events_outbox` 会话事件表。
 
 ## 0. 现状（可验证）
 
@@ -16,6 +16,8 @@
 | `model_providers` / `provider_models` / `provider_secrets` / `provider_jobs` | `003_models_templates` | 现状 | 服务商、加密密钥、模型目录与异步探测 job |
 | `agents` / `agent_routes` / `templates` / `agent_template_bindings` | `003_models_templates` | 现状 | Agent 状态、路由、模板多绑定 |
 | `agent_jobs` | `003_models_templates` | 现状 | npm 安装/更新/卸载 job：`state`、`progress_json`、`output_tail`、错误码与起止时间 |
+| `conversations` / `conversation_stages` / `chat_runs` / `chat_items` / `chat_queue` | `007_conversations` | 现状（M3） | 会话元数据、路由 pin、运行状态、消息投影与有界队列 |
+| `outbox` | `008_events_outbox` | 现状（M3） | 事件广播待办；事件本身与幂等回执沿用 `002_settings` 表 |
 
 迁移接口与事务规则以 `docs/v3/02-data-model.md` 为准（`STRICT` 表、`BEGIN IMMEDIATE`、SAVEPOINT 嵌套、
 checksum 校验、`AGKER_DB_SCHEMA_AHEAD` 拒绝降级）。`migrate()` / `rollback()` / `schemaStatus()`

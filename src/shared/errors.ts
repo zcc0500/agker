@@ -16,6 +16,7 @@ export type AgkerErrorCode =
   | 'AGKER_HTTP_UNAUTHORIZED'
   | 'AGKER_HTTP_NOT_FOUND'
   | 'AGKER_HTTP_INTERNAL'
+  | 'AGKER_RESOURCE_REQUIRED'
   | 'AGKER_PROTOCOL_MISMATCH'
   | 'AGKER_AUTH_REQUIRED'
   | 'AGKER_AUTH_FORBIDDEN'
@@ -64,6 +65,7 @@ export class AgkerError extends Error {
 function defaultStatus(code: AgkerErrorCode): number {
   switch (code) {
     case 'AGKER_HTTP_NOT_FOUND':
+    case 'AGKER_RESOURCE_REQUIRED':
       return 404;
     case 'AGKER_HTTP_UNAUTHORIZED':
     case 'AGKER_AUTH_REQUIRED':

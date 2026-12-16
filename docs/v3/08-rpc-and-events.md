@@ -402,7 +402,7 @@ workspace.changed
 | 项 | 状态 |
 |---|---|
 | `POST /api/rpc` 与分发器 | **现状**（M1） |
-| 事件信封 / `seq` / `epoch` / `hello` 补齐 | 部分：事件已落库并可广播，WS 客户端补齐/重放语义未实现 |
+| 事件信封 / `seq` / `epoch` / `hello` 补齐 | **现状**（M3：全局 seq、聚合 seq/epoch、WS 游标补齐/topic 过滤；超窗返回 resync） |
 | `mutation_receipts` 幂等 | **现状** |
 | 用户口令 + 设备会话 + CSRF | **现状** |
 | 密钥加密与只写不读 | **现状**（providers） |
@@ -411,6 +411,7 @@ workspace.changed
 | `providers.test` 推理端点验证 | **未实现**：仅 loopback `/models` 模型目录探测，响应带 `inferenceVerified=false` |
 | 错误对象 + `hint` | **现状** |
 | WS 未知帧失败关闭 | **现状**（`src/server/ws/hub.ts`） |
-| `reconcile()` 重启恢复 | 部分：Agent npm 遗留 job 标失败；会话/任务/团队恢复属 M3+ |
+| `reconcile()` 重启恢复 | **现状（M3）**：运行中会话回合标 failed、streaming 消息标 failed、排队消息 held；不重放 CLI；Agent npm 遗留 job 标失败 |
 | `settings.secret.*` / `settings.export` | 未实现 |
-| `skills.*` / `mcp.*` / `chat.*` / `tasks.*` / `squads.*` / `workspace.*` / `audit.list` | 未实现 |
+| `chat.list/get/create/rename/delete/send/queue/stop/subscribe/queue.*` | **现状（M3 服务端）**：RPC+真实 HTTP/WS 假 adapter 契约测试；CLI JSONL 流解析已提供。会话模型/模板切换及 UI 尚未实现 |
+| `skills.*` / `mcp.*` / `tasks.*` / `squads.*` / `workspace.*` / `audit.list` | 未实现 |

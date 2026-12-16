@@ -23,6 +23,7 @@ import { replyText, serveStaticFile } from './static.js';
 import type { Logger } from '../log.js';
 import { EventHub } from '../ws/hub.js';
 import { createRpcService } from '../rpc.js';
+import type { ChatAdapter } from '../chat/runtime.js';
 import { isLoopbackAddress } from './guard.js';
 
 export interface ServerDeps {
@@ -32,6 +33,7 @@ export interface ServerDeps {
   /** 访问口令；null = 未配置（只允许回环）。 */
   accessToken?: string | null;
   now?: () => Date;
+  chatAdapter?: ChatAdapter;
 }
 
 export interface AgkerServer {
@@ -47,7 +49,7 @@ export async function startServer(deps: ServerDeps): Promise<AgkerServer> {
   const startedAt = now().toISOString();
   const accessToken = deps.accessToken ?? null;
   const hub = new EventHub({ version: config.version, startedAt, logger, db });
-  const rpc = createRpcService({ db, host: config.host, dataDir: config.dataDir, home: config.home, nodePath: config.nodePath, npmPath: config.npmPath, npmRegistry: config.npmRegistry, startedAt, version: config.version, onEvents: (events) => hub.broadcastEvents(events) });
+  const rpc = createRpcService({ db, host: config.host, dataDir: config.dataDir, home: config.home, nodePath: config.nodePath, npmPath: config.npmPath, npmRegistry: config.npmRegistry, ...(deps.chatAdapter ? { chatAdapter: deps.chatAdapter } : {}), startedAt, version: config.version, onEvents: (events) => hub.broadcastEvents(events) });
   const log = logger.child({ mod: 'http' });
 
   const server = createServer((req, res) => {

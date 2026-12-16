@@ -7,14 +7,14 @@
 | 限制 | 影响 | 计划 |
 |---|---|---|
 | 旧 Rust 实现仍在仓库（`crates/`、`dist/`、`Cargo.toml`、`Cargo.lock`、旧 `tests/`、旧 `scripts/*.sh`、`fpk/src/app/ui` 之外的旧资源） | `git status` 看到两套代码；旧 `scripts/verify.sh` 仍指向 Cargo，不能作为 v3 门禁 | 由「清理旧实现」步骤整体删除；v3 门禁是 `npm test` / `node scripts/verify.mjs` |
-| **业务功能只落地了 M1+M2 的服务端**：口令/设备会话/设置、服务商/路由、Agent CLI 检测与内置 npm 安装/更新/卸载、模板多绑定都有 RPC 与契约测试；技能/MCP、会话、任务、团队、工作区**没有实现**，设置中心等页面也还没有 | 打开应用仍只有占位页；只能通过 `/api/rpc` 调用已实现方法 | 按 `docs/v3/11-milestones-wbs.md` 继续 M3–M6 与前端；规格见 `docs/v3/06`–`09` |
+| **业务功能已落地 M1+M2 与 M3 服务端切片**：新增会话/事件迁移、chat CRUD/send/queue/stop/subscribe、CLI JSONL 流解析、WS 重放和重启中断标记；技能/MCP、任务、团队、工作区与页面仍未实现 | 打开应用仍只有占位页；Agent CLI 的真实账号/不同版本协议仍需验证，stop 信号依赖 CLI 退出 | 按 `docs/v3/11-milestones-wbs.md` 继续 M3 剩余前端与 M4–M6；规格见 `docs/v3/06`–`09` |
 | **前端未接入**（没有 React/Vite 工程与产物） | 访问 `/` 只有内置占位页 | 前端模块交付后放入 `AGKER_PUBLIC`（`web/dist`），`fpk/build.sh` 会自动打包 |
 | **浏览器 E2E 未接入** | CI 的 `e2e` job 明确 skip | 前端交付 `tests/e2e/` + `npm run e2e` 后自动启用；用例矩阵已写（`docs/v3/10` §3） |
 | **`scripts/acceptance.sh` 不存在** | 任务书 §4.1 的「一键跑通」尚未具备 | 规格见 `docs/v3/10` §5，M8-01 落地 |
-| **RPC 已有 M1/M2 方法**（`auth.*`/`settings.*`/`providers.*`/`routes.*`/`agents.*`/`templates.*`），但没有前端、没有 WS 事件补齐，`chat.*`/`tasks.*`/`squads.*` 等仍不存在 | 事件只落库并广播，没有订阅游标/重放 | 契约见 `docs/v3/08`；其余方法按 M3–M6 实现 |
-| **数据表只有 `002_settings` 与 `003_models_templates` 两个业务迁移** | 没有会话/任务/团队/技能/工作区表 | 表设计见 `docs/v3/09`；按里程碑逐块加迁移 |
+| **RPC 已有 M1/M2 与 `chat.*` 服务端方法**，但没有前端；`tasks.*`/`squads.*` 等仍不存在 | 会话事件可按 WS 游标重放，超窗返回 resync；页面尚未消费 | 契约见 `docs/v3/08`；其余方法按 M4–M6 实现 |
+| **数据表已有 `007_conversations` + `008_events_outbox` 迁移** | 会话表与 outbox 已建立；其余任务/团队/技能/工作区表未建 | 表设计见 `docs/v3/09`；按里程碑逐块加迁移 |
 | **访问控制已有口令 + 设备会话 + CSRF**（M1）；`AGKER_ACCESS_TOKEN` 只保留兼容守卫 | 尚未做角色/方法级细粒度授权（第一版只有 owner） | 随设置页与权限模块补齐（`docs/v3/08` §5） |
-| **`WS /ws` 只有 `server.ready`/`ping`/`echo`** | 业务事件只广播给已连接客户端，没有 `hello.since` 补齐/重放 | 服务端模块按 `docs/v3/08` §4 扩展（M3） |
+| **`WS /ws` 已支持认证后 `hello.since` 补齐与 topic 过滤** | 没有完整客户端/UI 的自动重连体验；重启后仅靠游标重放 | 前端接入后按 `docs/v3/08` §4 验证 resync 与快照流程 |
 | **迁移器只有代码接口，没有 CLI** | 回滚要用脚本调用（`scripts/smoke-db-paths.mjs` 覆盖） | 交付 `agker db migrate/rollback/status` 子命令 |
 | **FPK 未在本机构建**（本机无 fnpack、无 Docker、WSL 无发行版） | `agker-0.2.0-1-x86.fpk` 尚未产出；包检查逻辑用合成样本自测通过 | 在 Debian 12 容器/CI 执行 `scripts/ci-fpk-debian12.sh` |
 | **未在真实 fnOS 安装/升级/卸载** | 生命周期只在模拟目录（Git Bash/Debian 容器）验证 | 需真机验收，安装前备份数据 |
@@ -30,7 +30,7 @@
 | 1. 首次配置（设口令 → 进设置） | 服务端口令/设置已实现；向导页面未实现 | M1 前端 |
 | 2. 安装 Agent（走内置 npm，真能用） | 服务端已实现：本地真实 `.tgz` + 内置 node/npm 的 install/update/uninstall 在单测与 RPC 测试通过；**FPK 打包产物里未实测** | M2 后端已完成 / M7 打包实测待做 |
 | 3. 配模型（服务商 + 路由） | 服务端已实现（loopback `/models` 目录探测，非推理验证）；设置页未实现 | M2 后端已完成 / 前端待做 |
-| 4. 对话（流式、停止、历史不丢） | 未实现 | M3 |
+| 4. 对话（流式、停止、历史不丢） | HTTP/RPC 与假 adapter 已验证会话持久化、流事件、停止状态、排队/恢复；真实 CLI 适配及 UI/真实账号未验 | M3 剩余工作与后续真实环境验收 |
 | 5. 任务（计划 → 审批 → 验收） | 未实现 | M4 |
 | 6. 团队（运行/暂停/恢复/收尾） | 未实现 | M5 |
 | 7. 打包安装（FPK 0.2.0-1 可装、升级保数据、卸载干净） | 未实现（仅脚本与包检查自测） | M7 |
