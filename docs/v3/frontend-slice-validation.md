@@ -1,0 +1,80 @@
+# 前端切片接续验证（Windows，本地 loopback）
+
+## 范围与接口
+
+- React 18 + Vite 6 静态前端，`web/dist` 不提交；`npm run build` 同时构建服务端与前端。
+- `node scripts/verify.mjs` 纳入前端 TypeScript 检查与 Vite 构建；浏览器门禁单独执行 `npm run test:web`。
+- 不修改 RPC/WS 公共接口、数据库或迁移；前端按现有 `chat.get.items[].body` 读取内容，按协议 2 发送 WS hello，重连重新读取快照。
+- 任务、团队、工作区与尚未接入的设置分组明确占位，不宣称完成。
+- 服务商目录探测成功不等于推理成功；CLI `unauthenticated` 不宣称已登录。模板选择只保存现有 templateId，不能证明后端已将系统提示词送入 CLI。
+
+## 启动
+
+以下为 Git Bash / Linux shell 命令（数据目录必须使用测试用的新目录）：
+
+```bash
+npm ci
+npm run build
+AGKER_HOST=127.0.0.1 AGKER_PORT=4790 \
+  AGKER_HOME="$(pwd -W 2>/dev/null || pwd)/.local/frontend-demo" \
+  AGKER_PUBLIC="$(pwd -W 2>/dev/null || pwd)/web/dist" \
+  node build/server/agker-server.cjs
+# 本地 URL: http://127.0.0.1:4790/
+```
+
+不设置 `AGKER_PUBLIC` 仍返回服务端内置占位页；未修改 FPK 集成。
+
+## 测试设计
+
+`tests/frontend-real-server-e2e.mjs` 使用临时 AGKER_HOME、随机访问口令、随机服务商密钥及随机 32 字节加密密钥；真实服务端/SQLite/RPC/WS，provider 只在 loopback 列模型，不调用真实推理。Agent 包在临时目录由 npm pack 生成并通过真实 Agent 安装 RPC 安装；registry 指向 loopback，浏览器阻止非 loopback HTTP 请求。
+
+覆盖首启口令、检测、真实新设备登录、服务商密钥提交清空/目录任务回读、模板多 Agent 绑定、真实 npm 安装、路由 UI 保存、外观保存/取消/回读、移动占位与会话列表；随后要求流式输出、工具步骤、stopRequested → stopped、刷新回读。DOM/存储/URL/WS/日志检查不含测试密钥。所有定位等待 90 秒；失败打印浏览器错误、实际服务日志并截图；清理临时数据。
+
+## 独立复核补充（接续复核，未改代码）
+
+- test-results 现有 agker-e2e-v22.24.0.log 为旧失败日志、agker-e2e-v26.15.0.log 为启动日志，均不能作为新成功摘要；E2E 成功时只写 stdout，需要另外落退出码。
+- 设置草稿取消：复核时 Appearance 页的「取消并回读」只调用 settings.get 回读、未调用 applyAppearance，原 E2E 仅在保存过 light 时才断言回读结果，未真正区分“草稿被应用”与“取消后未回滚”。已在 `tests/frontend-real-server-e2e.mjs` 补断言：草稿必须实际改变、草稿期间 `data-theme` 不得变化、取消后受控 select 必须回到服务端值；若真实实现存在草稿泄漏，该断言会失败而不是被保存值掩盖。
+- revision 保护：服务端 `settings.set` 在 `db.immediate` 事务内按 `expectedRevision` 校验并拒绝过期写入（`AGKER_STATE_CONFLICT`），客户端从 `settings.get` 读取 revision 后提交，未见绕过的路径；仍需真实请求验证。
+- Windows CLI 参数边界：runtime.ts 用 cmd.exe /d /s /c 调用 .cmd/.bat，并拒绝引号、百分号、感叹号、回车；用户提示词只经 stdin 传入，不放入命令行；取消时 taskkill /pid <pid> /t /f 按进程树退出。上述为我读代码的判断，仍需实测与真实 cmd 行为核对；另需核对 Windows 上非 .cmd 可执行文件、以及 taskkill 的退出是否被等待和记录。
+
+## 2026-12-16 本机最终结果
+
+| 命令 | Node 22.24.0 | Node 26.15.0 |
+| --- | --- | --- |
+| `npm run build` | 0 | 0 |
+| `npm test` | 0（73/73） | 0（73/73） |
+| `node scripts/verify.mjs` | 0（8/8 步） | 0（8/8 步） |
+| `git diff --check` | 0 | 0 |
+| `node tests/frontend-real-server-e2e.mjs` | 0 | 0 |
+
+Playwright 1.66.0 默认期望 Chromium 1259，但机器缓存的可执行浏览器是 Chromium 1255；两版本 E2E 均显式设置 `AGKER_TEST_BROWSER_EXECUTABLE` 指向已安装的 `chromium-1255/chrome-win64/chrome.exe`，未下载浏览器。Node 22.24.0 是 npm `node@22.24.0` 包提供的便携运行时，不包含 npm-cli；Node 22 E2E 显式通过 `AGKER_TEST_NPM` 指向机器已安装的 npm CLI，由 Node 22 进程执行。上述初始工具发现失败（Node 26 默认浏览器路径、Node 22 未附 npm-cli）已在设置路径后重跑通过；不是业务测试失败。
+
+关键浏览器覆盖：首启口令与 Agent 检测、独立新设备登录、服务商保存/模型目录回读/密钥输入清空、模板创建与多 Agent 绑定、真实 npm tarball 安装、模型路由保存、外观保存/取消/服务端回读、390×844 移动布局、会话流式文本与工具步骤、停止请求到终态、刷新后会话消息恢复。两版均检查浏览器 DOM/输入/本地与会话存储/URL/WS/服务日志无随机凭据，浏览器错误数为 0。
+
+截图（两版 E2E 输出覆盖相同文件）：`test-results/agker-e2e-desktop.png`（会话流式与停止终态）、`test-results/agker-e2e-mobile.png`（390×844 任务诚实占位）、`test-results/agker-e2e-desktop-settings.png`（实际为会话界面）、`test-results/agker-e2e-v22.24.0-appearance.png`、`test-results/agker-e2e-v26.15.0-appearance.png`（保存/取消回读后的外观页）。手动目视复核桌面与移动截图，未见口令或密钥。
+
+命令退出码由实际 PowerShell `$LASTEXITCODE` 采集；Node 26 的独立结果日志为 `test-results/node26-build.log`、`node26-test.log`、`node26-verify.log`、`node26-diff-check.log`。工作树可能包含其他成员累积的未提交内容；本轮未提交、未推送。v3 整体仍不完整：任务/团队服务端、FPK、Debian CI 等未在本切片交付或验证，不能据此宣称整体完成。
+
+## 2026-12-16 独立复核（双版本全门禁重跑）
+
+复核环境：Node 22.24.0 便携运行时 `agker-node22-tmp\node-v22.24.0-win-x64\node.exe`，`AGKER_TEST_NPM` 显式指向其内置 `node_modules\npm\bin\npm-cli.js`；Node 26.15.0 为系统 `C:\Program Files\nodejs\node.exe`，系统 npm。两版本均设 `AGKER_TEST_BROWSER_EXECUTABLE=%LOCALAPPDATA%\ms-playwright\chromium-1255\chrome-win64\chrome.exe`（未下载新浏览器，未放宽断言）。每个版本按 ci → build → test → verify → E2E → diff-check 顺序执行，不并行 E2E。
+
+| 命令 | Node 22.24.0 | Node 26.15.0 |
+| --- | --- | --- |
+| `npm ci` | 0 | 0 |
+| `npm run build` | 0 | 0 |
+| `npm test` | 0（73/73） | 0（73/73） |
+| `npm run verify` | 0（8/8 步） | 0（8/8 步） |
+| `node tests/frontend-real-server-e2e.mjs` | 0 | 0 |
+| `git diff --check` | 0 | 0 |
+
+逐条退出码日志（独立目录）：`test-results/indep-review/node22-postfix-20261216-221822.log` 对应 Node 22 全流程，`test-results/indep-review/node26-postfix-20261216-221822.log` 对应 Node 26 全流程。此前命令前导失败日志中，`node22-20261216-220911.log` 为修复前 Node 22 的 ci/build/test/verify 首轮；`node26-20261216-221053.log` 为 Node 26 首轮；E2E 独立日志 `node22-e2e-*.log`、`node26-e2e-*.log`、`node26-e2e-strict-settings-*.log` 均在 `test-results/indep-review/` 下，各自带 `### EXIT[e2e]=0`。旧 `test-results/agker-e2e-v22.24.0.log` 为上一次失败残留，未作为依据；本次 E2E 成功输出已写入独立日志中的 `status: passed` 与 `### EXIT[e2e]=0`。
+
+安全复核结论：
+
+- 密钥不回显：E2E 断言 DOM、输入值、localStorage/sessionStorage、URL、WS 帧、服务端日志均不含随机服务商密钥和访问口令；服务商密钥输入在提交前清空；`assertNoSecrets` 也作用于第二浏览器上下文。
+- revision 保护：设置保存携带 `expectedRevision`，服务端在 `db.immediate` 事务内校验过期并返回 `AGKER_STATE_CONFLICT`；服务端单测 `src/server/http/server.test.ts` 覆盖并发冲突。
+- 草稿取消：E2E 断言草稿选择后 `data-theme` 不变、取消后受控 select 回到服务端已保存值、服务端值不变；覆盖保存 light 后连续两次取消 dark/system，以及刷新后再取消。
+- Windows cmd 边界：单测覆盖 `/d /s /c` 固定形态、路径含空格引号、提示词只走 stdin、`%`/`!`/引号注入被拒绝且不 spawn、非零退出回显、abort 时通过 `taskkill.exe /pid <pid> /t` 杀进程树、非 Windows 保持 shell:false；双版本真实服务端 E2E 在 Windows 上以 `.cmd` 假 CLI 跑通流式文本、工具步骤、stopRequested → stopped 与刷新恢复。
+
+本切片仍只是本机首启/设置/会话切片，使用本地假 Agent 与 loopback 模型目录，不是三 Agent 真实推理认证；任务/团队/技能 MCP/工作区、真实供应商路由、Debian/FPK 全局门禁未在本切片验证。

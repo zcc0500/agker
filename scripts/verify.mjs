@@ -22,6 +22,8 @@ if (!existsSync(tsc)) {
 const steps = [
   { name: 'typecheck', args: [tsc, '-p', 'tsconfig.json'] },
   { name: 'build', args: ['scripts/build.mjs'] },
+  { name: 'typecheck:web', args: [tsc, '-p', 'web/tsconfig.json'] },
+  { name: 'build:web', args: [join(root, 'node_modules', 'vite', 'bin', 'vite.js'), 'build', '--config', 'web/vite.config.ts'] },
   { name: 'test', args: ['scripts/test.mjs'] },
   { name: 'self-test:package-check', args: ['scripts/self-test-package-check.mjs'] },
 ];

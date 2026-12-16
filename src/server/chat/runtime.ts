@@ -36,16 +36,49 @@ export function parseAgentStdoutLine(line: string, onText: (text: string) => voi
   }
 }
 
-export const cliChatAdapter: ChatAdapter = (input) => new Promise((resolve, reject) => {
+interface CliSpawnOptions { platform?: NodeJS.Platform; comSpec?: string; spawnProcess?: typeof spawn }
+
+/** Build a cmd.exe invocation without ever putting the user prompt in a command string.
+ * cmd.exe expands percent variables even inside quotes, so reject expansion/quote/control
+ * characters rather than trying to emulate its several parsing layers. Other metacharacters
+ * remain inside double-quoted arguments and cannot become operators.
+ */
+export function windowsCmdInvocation(executable: string, args: string[]): { command: string; args: string[] } {
+  const quote = (value: string): string => {
+    if (/[\"%!\r\n]/.test(value)) throw new AgkerError('AGKER_AGENT_NOT_READY', 'Agent CLI 参数含不支持的 Windows shell 字符', { hint: '检查模型 ID 或 CLI 安装路径后重试。', status: 409 });
+    return `\"${value}\"`;
+  };
+  const command = `\"${quote(executable)} ${args.map(quote).join(' ')}\"`;
+  return { command, args: ['/d', '/s', '/c', command] };
+}
+
+export function createCliChatAdapter(options: CliSpawnOptions = {}): ChatAdapter {
+  const platform = options.platform ?? process.platform;
+  const spawnProcess = options.spawnProcess ?? spawn;
+  const comSpec = options.comSpec ?? process.env['ComSpec'] ?? 'cmd.exe';
+  return (input) => new Promise((resolve, reject) => {
   const args = input.agent === 'claude' ? ['-p', '--model', input.modelId, '--output-format', 'stream-json', '--verbose']
     : input.agent === 'codex' ? ['exec', '--json', '-c', `model=${input.modelId}`, '-']
     : ['run', '--model', input.modelId, '--format', 'json'];
-  const child = spawn(input.executable, args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true, env: { PATH: process.env.PATH ?? '', NO_COLOR: '1', CI: '1' } });
+  const windowsBatch = platform === 'win32' && /\.(cmd|bat)$/i.test(input.executable);
+  const invocation = windowsBatch ? windowsCmdInvocation(input.executable, args) : null;
+  const child = windowsBatch
+    ? spawnProcess(comSpec, invocation!.args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true, windowsVerbatimArguments: true, env: { PATH: process.env.PATH ?? '', NO_COLOR: '1', CI: '1' } })
+    : spawnProcess(input.executable, args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true, env: { PATH: process.env.PATH ?? '', NO_COLOR: '1', CI: '1' } });
   let pending = '';
   let stderr = '';
   let settled = false;
-  const finish = (error?: Error): void => { if (settled) return; settled = true; input.signal.removeEventListener('abort', abort); error ? reject(error) : resolve(); };
-  const abort = (): void => { child.kill('SIGTERM'); const timer = setTimeout(() => child.kill('SIGKILL'), 1500); timer.unref(); };
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const finish = (error?: Error): void => { if (settled) return; settled = true; if (killTimer) clearTimeout(killTimer); input.signal.removeEventListener('abort', abort); error ? reject(error) : resolve(); };
+  const terminate = (force: boolean): void => {
+    // Killing cmd.exe alone leaves its CLI child holding the output pipes open.
+    // taskkill receives only a kernel-assigned numeric PID, never user content.
+    if (windowsBatch && child.pid !== undefined) {
+      const killer = spawnProcess(`${process.env['SystemRoot'] ?? 'C:\\Windows'}\\System32\\taskkill.exe`, ['/pid', String(child.pid), '/t', ...(force ? ['/f'] : [])], { shell: false, windowsHide: true, stdio: 'ignore' });
+      killer.once('error', () => { child.kill(force ? 'SIGKILL' : 'SIGTERM'); });
+    } else child.kill(force ? 'SIGKILL' : 'SIGTERM');
+  };
+  const abort = (): void => { terminate(false); killTimer = setTimeout(() => terminate(true), 1500); killTimer.unref(); };
   input.signal.addEventListener('abort', abort, { once: true });
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk: string) => {
@@ -63,7 +96,10 @@ export const cliChatAdapter: ChatAdapter = (input) => new Promise((resolve, reje
     else finish();
   });
   child.stdin.end(input.text);
-});
+  });
+}
+
+export const cliChatAdapter: ChatAdapter = createCliChatAdapter();
 
 export class ChatRuntime {
   readonly #db: AgkerDatabase; readonly #now: () => Date; readonly #adapter: ChatAdapter; readonly #emit: ChatRuntimeOptions['emit'];
