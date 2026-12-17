@@ -30,8 +30,9 @@ test('migrate：全新库从 0 到当前版本，建表并写入迁移记录', (
     const report = migrate(db);
     assert.equal(report.from, 0);
     assert.equal(report.to, MIGRATIONS.length);
-    assert.equal(MIGRATIONS.at(-1)?.id, '009_tasks', '任务迁移追加到既有迁移末尾');
-    assert.equal(db.pragmas().userVersion, 6, '当前 M4 schema 版本');
+    assert.equal(MIGRATIONS.at(-2)?.id, '009_tasks', 'Squad 迁移追加在任务迁移之后');
+    assert.equal(MIGRATIONS.at(-1)?.id, '010_squads', 'Squad 迁移追加到末尾');
+    assert.equal(db.pragmas().userVersion, 7, '当前 M5 schema 版本');
     assert.deepEqual(report.applied, MIGRATIONS.map((migration) => migration.id));
     assert.ok(hasTable(db, 'app_meta'));
     assert.equal(db.pragmas().userVersion, MIGRATIONS.length, 'PRAGMA user_version 与迁移版本同步');

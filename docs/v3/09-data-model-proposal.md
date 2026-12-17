@@ -456,7 +456,9 @@ CREATE TABLE approval_grants (
 
 **默认安全**：没有匹配的 `allow` 授权时，写文件/执行命令/联网一律 `pending` 等人工；`deny` 规则优先于 `allow`。
 
-## 7. 团队（Squad）
+## 7. 团队（Squad）——现状（`010_squads`，迁移版本 7）
+
+实现使用稳定文本 ID、attempt、错误/结果与 `retry_of`；队长通过数据库 CHECK 强制 `readOnly`，服务层强制恰好一名队长和至少一名 develop 成员。`squad_runs` 的 `cancelRequested` 与 `cancelled` 分开，重启将运行暂停、活动工作失败、未启动工作保留可见待处理状态。可写工作由单进程调度器串行派发，只读工作可并行；实际 Agent CLI 必须通过可注入 `SquadRunner` 提供，默认 runner 显式失败，不伪造成功。
 
 ```sql
 CREATE TABLE squads (                       -- 预设（提案，011_squads）
@@ -589,7 +591,7 @@ CREATE TABLE server_runs (                  -- 用于重启恢复与诚实标记
 | 7 | `008_events_outbox` | 无 | 删 `mutation_receipts`、`outbox`、`events` |
 | 实际版本 6 | `009_tasks` | `007` | 删 `ux_task_approval_run`、`idx_task_approvals_task`、`ux_task_approval_pending`、`task_approvals`、`idx_tasks_conversation`、`idx_tasks_board`、`tasks` |
 | 后续 | 计划审批与 attempts（编号待定） | 任务切片后续扩展 | 落地时追加新迁移，不复用已发布编号 |
-| 后续 | `011_squads` | `005`、任务表 | 删 `squad_works`、`squad_runs`、`squad_members`、`squads` |
+| 实际版本 7 | `010_squads` | `003`、`009_tasks` | 删 `squad_works`、索引、`squad_runs`、索引、`squad_members`、索引、`squads` |
 | 11 | `012_audit` | 无 | 删 `server_runs`、`audit_log` |
 
 规则：
@@ -638,13 +640,12 @@ pending_review ──needs_rework(reason)──> needs_rework ──start──>
 ### 13.3 团队运行 `squad_runs.state` / 工作 `squad_works.state`
 
 ```
-run:  queued → running → review → (finish) 完成
-      running → paused → running      （resume）
-      running/paused → cancelled
-      running → failed                （推进失败自动置）
-work: queued → starting → running → completed | failed | awaiting
-      failed → 重试生成新 work（retry_of）
-      failed/cancelled → closed_reason 写入后不再计数
+run:  queued → running → paused → running
+      running/paused → cancelRequested → cancelled
+      running → failed → running（重试）→ finished
+work: queued → running → completed | failed | awaiting
+      failed → 重试生成新 work（retry_of，attempt +1）
+      failed/queued/cancelled → closed（必须写原因，结论不冒充成功）
 ```
 
 **收尾条件**（`runs.finish` 的判定，写死在服务层并有测试）：
@@ -678,7 +679,7 @@ work: queued → starting → running → completed | failed | awaiting
 4. `005_agents_templates`（Agent 状态 + 模板 + 多绑定）。
 5. `006_skills_mcp`。
 6. `007_conversations` + 7. `008_events_outbox` —— **必须紧邻**：会话没有事件通道就是半成品（有消息不推送）。
-8. `009_approvals` → 9. `010_tasks` → 10. `011_squads` → 11. `012_audit`。
+8. `009_approvals` → 9. `010_tasks` → 10. `010_squads` → 11. `012_audit`。
 
 其中 `007` 依赖 `005`（`conversations.template_id`）与 `003`（`conversations.project_id`），`010` 依赖 `003`，
 `011` 依赖 `005` 与 `010`；这些依赖已在 §11 表里标注。

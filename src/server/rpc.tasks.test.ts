@@ -67,11 +67,11 @@ async function runChat(call: (method: string, params: Record<string, unknown>) =
 test('M4 task migration rolls back and reapplies cleanly', () => {
   const db = openDatabase({ file: ':memory:' });
   try {
-    const before = migrate(db); assert.equal(before.to, 6);
+    const before = migrate(db); assert.equal(before.to, 7);
     assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='task_approvals'").get() !== undefined, true);
-    assert.deepEqual(rollback(db, 1), { rolledBack: ['009_tasks'], to: 5 });
-    assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'").get(), undefined);
-    assert.deepEqual(migrate(db).applied, ['009_tasks']);
+    assert.deepEqual(rollback(db, 1), { rolledBack: ['010_squads'], to: 6 });
+    assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'").get() !== undefined, true);
+    assert.deepEqual(migrate(db).applied, ['010_squads']);
   } finally { db.close(); }
 });
 

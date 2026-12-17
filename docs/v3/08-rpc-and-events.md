@@ -185,13 +185,13 @@ POST /api/rpc                    WS /ws
 
 | 方法 | 用途 | 幂等 | 事件 |
 |---|---|---|---|
-| `squads.list` / `squads.create` / `squads.update` / `squads.delete` | 团队预设（成员角色/权限） | 键 | `squads.changed` |
-| `runs.start` | 为任务启动团队运行（`planFirst` 可选） | 键 | `run.state` |
-| `runs.pause` / `runs.resume` / `runs.cancel` | 暂停/恢复/取消 | 键 | `run.state` |
-| `runs.retryWork` / `runs.closeWork` | 重试失败工作 / 关闭并写原因 | 键 | `work.state` |
-| `runs.finish` | 收尾（校验通过才允许） | 键 | `run.state` |
-| `runs.get` | 运行详情（工作列表、收件箱、阻塞项） | 读 | — |
-| `works.answer` | 成员提问的回答（队长或用户） | 键 | `work.state` |
+| `squads.list` / `squads.create` / `squads.update` / `squads.delete` | 团队预设（从已登记 Agent 与模板配置成员；队长只读、至少一名成员可写） | 读/键 | `squads.changed` |
+| `runs.start` | 为进行中任务启动运行；提交规划结果与派工列表，立即返回运行快照 | 键 | `run.state`、`work.state` |
+| `runs.pause` / `runs.resume` / `runs.cancel` | 暂停、恢复、请求取消；取消请求与已终止分别可见 | 键 | `run.state` |
+| `runs.retryWork` / `runs.closeWork` | 以新稳定 work ID 重试失败项 / 关闭失败或未启动项并写原因 | 键 | `work.state` |
+| `runs.finish` | 收尾；幂等，允许清理完未启动/失败项后完成 | 键 | `run.state` |
+| `runs.get` | 运行详情（所有 work、attempt、结果、错误与阻塞项） | 读 | — |
+| `works.answer` | 回答成员等待问题（当前 runner 扩展点） | 键 | `work.state` |
 
 ### 3.9 `chat`
 
@@ -419,4 +419,5 @@ workspace.changed
 | `settings.secret.*` / `settings.export` | 未实现 |
 | `chat.list/get/create/rename/delete/send/queue/stop/subscribe/queue.*` | **现状（M3 服务端）**：RPC+真实 HTTP/WS 假 adapter 契约测试；CLI JSONL 流解析已提供。会话模型/模板切换及 UI 尚未实现 |
 | `tasks.*`（见 §3.11） | **现状（M4 后端切片）**，未接任务 UI |
-| `skills.*` / `mcp.*` / `squads.*` / `workspace.*` / `audit.list` | 未实现 |
+| `squads.*` / `runs.*` / `works.answer` | **现状（M5 服务端纵切片）**；运行器可注入，默认失败关闭，不接真实 Agent CLI，也未接 UI |
+| `skills.*` / `mcp.*` / `workspace.*` / `audit.list` | 未实现 |

@@ -1,6 +1,6 @@
 # 10 验收用例矩阵
 
-> 状态：§1 为基座现状；M2 服务商/路由/Agent/模板的契约测试已落地并纳入 `npm test`，其余 M1/M3+ 与打包/E2E 仍为提案。未跑过的不得写成通过。
+> 状态：§1 为基座现状；M2 服务商/路由/Agent/模板与 M5 团队服务端契约测试已落地并纳入 `npm test`，其余 M1/M3+ 与打包/E2E 仍为提案。未跑过的不得写成通过。
 > `scripts/acceptance.sh` **尚未创建**（任务书 §4.1 要求），见 §5。M2 的本地实跑证据见 `src/server/agents/manager.test.ts`、`src/server/rpc.agents.test.ts`。
 > 用例 ID 规则：`AC-<域>-<两位序号>`。域：`SET` 设置 / `SEC` 安全 / `PRV` 服务商 / `RT` 路由 / `AGT` 智能体 /
 > `TPL` 模板 / `EXT` 技能与 MCP / `CHAT` 会话 / `TASK` 任务 / `SQ` 团队 / `WS` 工作区 / `PKG` 打包 / `LIFE` 生命周期 / `REL` 恢复。
@@ -94,10 +94,10 @@
 
 | ID | 用例 | 断言 | 证据 |
 |---|---|---|---|
-| `AC-SQ-01` | 角色约束 | 队长必须 `readOnly`；缺 `develop` 或队长可写 → 创建/启动被拒并说明 | 反例 |
+| `AC-SQ-01` | 角色约束 | 队长必须 `readOnly`；缺 `develop` 或队长可写 → 创建/启动被拒并说明 | 反例（`rpc.squads.test.ts`） |
 | `AC-SQ-02` | 可写串行、只读并行 | 同时派 2 个 `develop` 工作：任一时刻至多 1 个 `running`；2 个 `readOnly` 可同时 `running` | 时间线 |
 | `AC-SQ-03` | 暂停 | `runs.pause` → 运行 `paused`、开放工作转 `cancelled(用户停止)`，队长与成员会话被中断 | 状态快照 |
-| `AC-SQ-04` | 恢复 | `runs.resume` → 回到 `running` 并推进；已完成工作不重跑 | 事件序列 |
+| `AC-SQ-04` | 恢复 | `runs.resume` → 回到 `running` 并推进；已完成工作不重跑 | 事件序列（`rpc.squads.test.ts`） |
 | `AC-SQ-05` | 取消 | `runs.cancel` → 运行 `cancelled`；不得残留 running 工作 | 快照 |
 | `AC-SQ-06` | 重试失败工作 | `runs.retryWork` 生成 `retry_of` 新工作；原工作仍记为失败 | 表快照 |
 | `AC-SQ-07` | 关闭失败工作 | `runs.closeWork` 必填原因；解除收尾阻塞但**不计为成功**（审计与统计仍为失败） | 断言 |
