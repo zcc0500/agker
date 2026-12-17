@@ -103,6 +103,9 @@
 | `AC-SQ-07` | 关闭失败工作 | `runs.closeWork` 必填原因；解除收尾阻塞但**不计为成功**（审计与统计仍为失败） | 断言 |
 | `AC-SQ-08` | 收尾不被卡死 | 存在 1 个失败未关闭工作 → `finish` 返回 `AGKER_SQUAD_FINISH_BLOCKED` 并列出阻塞项；关闭后可 `finish`；**不存在永久卡死路径**（连续重试 3 次后仍能收尾） | 两段序列 |
 | `AC-SQ-09` | 成员提问 | `works.answer` 后工作从 `awaiting` 回 `running/completed`；提问可见、可回答 | 事件 |
+| `AC-SQ-10` | 规划与历史恢复 | `runs.plan` 同输入生成相同 plan/work ID，队长只读且标记 `not_started`，不落库不调 runner；`runs.list` 分页/状态过滤/非法游标拒绝，并在服务重启后读回同一历史快照 | `rpc.squads.test.ts` |
+| `AC-SQ-11` | 受控 runner 注入 | 显式 in-process runner 仅可绑定 loopback server（`startServer`/`createRpcService` 双重校验，非 loopback 抛 `AGKER_CONFIG_INVALID`）；公共 RPC 无 runner/命令配置面（夹带字段被忽略）；未注入 runner 时工作失败关闭、不伪造成功 | `rpc.squads.test.ts` |
+| `AC-SQ-12` | 暂停/取消/关闭收尾 | `pause` 中止运行中工作记 `failed`、`queued` 保持队列；`resume` 只跑未完成项、不重跑已完成；`cancel` 先 `cancelRequested` 再 `cancelled`；`retryWork` 生成 `retry_of/attempt+1` 新工作且原失败保留；关闭全部失败/排队项后 `finish` 必然可完成（无永久卡死） | `rpc.squads.test.ts` |
 
 ### 2.7 工作区
 

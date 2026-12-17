@@ -25,6 +25,7 @@ import { EventHub } from '../ws/hub.js';
 import { createRpcService } from '../rpc.js';
 import type { ChatAdapter } from '../chat/runtime.js';
 import { isLoopbackAddress } from './guard.js';
+import type { SquadRunner } from '../squads/service.js';
 
 export interface ServerDeps {
   config: ServerConfig;
@@ -34,6 +35,8 @@ export interface ServerDeps {
   accessToken?: string | null;
   now?: () => Date;
   chatAdapter?: ChatAdapter;
+  /** Explicit in-process runner injection for loopback-only development/tests; never derived from HTTP input. */
+  squadRunner?: SquadRunner;
 }
 
 export interface AgkerServer {
@@ -48,8 +51,9 @@ export async function startServer(deps: ServerDeps): Promise<AgkerServer> {
   const now = deps.now ?? (() => new Date());
   const startedAt = now().toISOString();
   const accessToken = deps.accessToken ?? null;
+  if (deps.squadRunner && !isLoopbackAddress(config.host)) throw new AgkerError('AGKER_CONFIG_INVALID', 'Squad runner 注入仅允许 loopback 服务', { hint: '移除 squadRunner 注入，生产服务默认使用 fail-closed runner。' });
   const hub = new EventHub({ version: config.version, startedAt, logger, db });
-  const rpc = createRpcService({ db, host: config.host, dataDir: config.dataDir, home: config.home, nodePath: config.nodePath, npmPath: config.npmPath, npmRegistry: config.npmRegistry, ...(deps.chatAdapter ? { chatAdapter: deps.chatAdapter } : {}), startedAt, version: config.version, onEvents: (events) => hub.broadcastEvents(events) });
+  const rpc = createRpcService({ db, host: config.host, dataDir: config.dataDir, home: config.home, nodePath: config.nodePath, npmPath: config.npmPath, npmRegistry: config.npmRegistry, ...(deps.chatAdapter ? { chatAdapter: deps.chatAdapter } : {}), ...(deps.squadRunner ? { squadRunner: deps.squadRunner } : {}), startedAt, version: config.version, onEvents: (events) => hub.broadcastEvents(events) });
   const log = logger.child({ mod: 'http' });
 
   const server = createServer((req, res) => {

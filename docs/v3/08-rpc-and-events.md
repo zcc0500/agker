@@ -187,12 +187,18 @@ POST /api/rpc                    WS /ws
 | 方法 | 用途 | 幂等 | 事件 |
 |---|---|---|---|
 | `squads.list` / `squads.create` / `squads.update` / `squads.delete` | 团队预设（从已登记 Agent 与模板配置成员；队长只读、至少一名成员可写） | 读/键 | `squads.changed` |
+| `runs.plan` | 从持久化任务、团队成员与模板生成可审计的只读规划及稳定 SHA-256 work ID；不创建运行、不启动 Agent，返回 `execution: 'not_started'` | 读 | — |
+| `runs.list` | 分页读取持久化运行历史；支持 `status` 过滤，重启后仍可恢复列表快照 | 读 | — |
 | `runs.start` | 为进行中任务启动运行；提交规划结果与派工列表，立即返回运行快照 | 键 | `run.state`、`work.state` |
 | `runs.pause` / `runs.resume` / `runs.cancel` | 暂停、恢复、请求取消；取消请求与已终止分别可见 | 键 | `run.state` |
 | `runs.retryWork` / `runs.closeWork` | 以新稳定 work ID 重试失败项 / 关闭失败或未启动项并写原因 | 键 | `work.state` |
 | `runs.finish` | 收尾；幂等，允许清理完未启动/失败项后完成 | 键 | `run.state` |
 | `runs.get` | 运行详情（所有 work、attempt、结果、错误与阻塞项） | 读 | — |
 | `works.answer` | 回答成员等待问题（当前 runner 扩展点） | 键 | `work.state` |
+
+`runs.plan` 与 `runs.list` 都是读方法（`READ_METHODS`），不要求 `idempotencyKey`、不写 `mutation_receipts`。`runs.list` 使用与其他列表相同的 `{limit?:1..200,cursor?:string,status?:状态}` 分页约定（`nextCursor` 为 base64 的 `{at,id}`，与 `chat.list`/`tasks.list` 一致），按 `started_at DESC,id DESC` 排序；每项含 `plan`（还原的对象）与 `works`（含 `result`/`delivered`/`retryOf`）。`runs.plan` 基于当前任务、团队成员和成员已绑定模板即时生成，不落库；相同持久化输入生成相同 64 位小写十六进制 SHA-256 plan/work ID，并返回 `memberTemplates` 供审计。规划内容显式标记 `readOnly:true` 与 `execution:'not_started'`，只有显式 `runs.start` 才创建运行。HTTP 公共参数永不接受 runner/命令配置（夹带的 `runner`/`command` 等字段被忽略）；开发/测试可通过 `startServer({squadRunner})` 或 `createRpcService({squadRunner})` 注入进程内受控 runner，但仅当监听 host 为 loopback（非 loopback 抛 `AGKER_CONFIG_INVALID`，`server.ts` 与 `rpc.ts` 双重校验）；默认不注入时 runner 失败关闭（工作记为 `failed`，不冒充成功）。
+
+暂停语义（`runs.pause`）：运行状态置 `paused`，正在执行的 work 被 abort 并记为 `failed`（附原因，`delivered=0`），未启动的 work 保持 `queued`；`runs.resume` 后 `queued` 的 work 继续执行，已完成/已失败的不重跑。取消（`runs.cancel`）：`queued` 立即记 `cancelled`，`running` 在 runner 确认停止后才结算，运行先 `cancelRequested` 后 `cancelled`。`runs.finish` 仅在没有 `queued/starting/running/awaiting` 且没有未关闭 `failed` 工作时允许，否则 `AGKER_SQUAD_FINISH_BLOCKED` 并列出阻塞项。
 
 ### 3.9 `chat`
 
@@ -421,5 +427,5 @@ workspace.changed
 | `settings.secret.*` / `settings.export` | 未实现 |
 | `chat.list/get/create/rename/delete/send/queue/stop/subscribe/queue.*` | **现状（M3 服务端）**：RPC+真实 HTTP/WS 假 adapter 契约测试；CLI JSONL 流解析已提供。会话模型/模板切换及 UI 尚未实现 |
 | `tasks.*`（见 §3.11） | **现状（M4 后端切片）**，未接任务 UI |
-| `squads.*` / `runs.*` / `works.answer` | **现状（M5 服务端纵切片）**；运行器可注入，默认失败关闭，不接真实 Agent CLI，也未接 UI |
+| `squads.*` / `runs.*` / `works.answer` | **现状（M5 服务端纵切片 + M7b）**：`runs.plan`（只读稳定 SHA-256 规划，不落库不调 runner）与 `runs.list`（分页/状态过滤，重启可恢复）已实现；运行器只能通过 `startServer`/`createRpcService` 的显式 loopback 进程内注入，HTTP 无 runner/命令配置面，默认失败关闭；不接真实 Agent CLI |
 | `skills.*` / `mcp.*` / `workspace.*` | **现状（M6 后端纵切片）**：仅本地技能目录 + 受控 Node stdio MCP + `<AGKER_HOME>/workspaces` 内项目；文件树/预览/Git 为只读，不接外部市场、远程 HTTP MCP、工具执行或前端 UI |

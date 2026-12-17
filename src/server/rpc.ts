@@ -28,7 +28,7 @@ const DEFAULT_SETTINGS: Record<string, { value: unknown; effect: 'immediate' | '
   'appearance.language': { value: 'zh-CN', effect: 'immediate' },
   'security.approval.default': { value: 'ask', effect: 'immediate' },
 };
-const READ_METHODS = new Set(['system.hello', 'auth.status', 'settings.get', 'providers.list', 'providers.job', 'routes.get', 'agents.list', 'agents.job', 'templates.list', 'chat.list', 'chat.get', 'chat.subscribe', 'tasks.list', 'tasks.get', 'squads.list', 'runs.get', 'skills.list', 'mcp.list', 'mcp.test', 'workspace.roots.list', 'workspace.projects.list', 'workspace.tree', 'workspace.readFile', 'workspace.git.status', 'workspace.git.diff']);
+const READ_METHODS = new Set(['system.hello', 'auth.status', 'settings.get', 'providers.list', 'providers.job', 'routes.get', 'agents.list', 'agents.job', 'templates.list', 'chat.list', 'chat.get', 'chat.subscribe', 'tasks.list', 'tasks.get', 'squads.list', 'runs.get', 'runs.list', 'runs.plan', 'skills.list', 'mcp.list', 'mcp.test', 'workspace.roots.list', 'workspace.projects.list', 'workspace.tree', 'workspace.readFile', 'workspace.git.status', 'workspace.git.diff']);
 const PUBLIC_METHODS = new Set(['system.hello', 'auth.status']);
 const MUTATING_METHODS = new Set(['auth.password.set', 'auth.login', 'auth.logout', 'auth.sessions.revoke', 'settings.set', 'settings.reset', 'providers.create', 'providers.update', 'providers.delete', 'providers.setSecret', 'providers.clearSecret', 'providers.test', 'providers.fetchModels', 'routes.set', 'templates.create', 'templates.update', 'templates.duplicate', 'templates.delete', 'templates.bind', 'templates.unbind', 'agents.detect', 'agents.install', 'agents.update', 'agents.uninstall', 'agents.setDefaultTemplate', 'chat.create', 'chat.rename', 'chat.delete', 'chat.send', 'chat.queue', 'chat.stop', 'chat.queue.release', 'chat.queue.cancel', 'chat.queue.move', 'tasks.create', 'tasks.update', 'tasks.start', 'tasks.submit', 'tasks.decide', 'tasks.complete', 'tasks.delete', 'squads.create', 'squads.update', 'squads.delete', 'runs.start', 'runs.pause', 'runs.resume', 'runs.cancel', 'runs.retryWork', 'runs.closeWork', 'runs.finish', 'works.answer', 'skills.scan', 'skills.bind', 'skills.unbind', 'mcp.create', 'mcp.update', 'mcp.delete', 'mcp.start', 'mcp.stop', 'mcp.bind', 'mcp.unbind', 'workspace.roots.add', 'workspace.roots.remove', 'workspace.projects.add', 'workspace.projects.remove']);
 const SETTINGS_KEY = /^[a-z][a-zA-Z0-9]*(?:\.[a-zA-Z][a-zA-Z0-9]*)+$/;
@@ -39,6 +39,7 @@ export interface RpcService { handle(req: IncomingMessage, res: ServerResponse, 
 
 export function createRpcService(options: RpcServiceOptions): RpcService {
   const { db } = options;
+  if (options.squadRunner && !isLoopbackAddress(options.host)) throw new AgkerError('AGKER_CONFIG_INVALID', 'Squad runner 注入仅允许 loopback 服务', { hint: '移除 squadRunner 注入，生产服务默认使用 fail-closed runner。' });
   const now = options.now ?? (() => new Date());
   let pendingEvents: EventRecord[] = [];
   let commandActive = false;
@@ -115,10 +116,12 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
     'tasks.decide': (params) => tasks.decide(params),
     'tasks.complete': (params) => tasks.complete(params),
     'tasks.delete': (params) => tasks.delete(params),
-    'squads.list': () => squads.list(),
+    'squads.list': () => squads.listSquads(),
     'squads.create': (params) => squads.create(params),
     'squads.update': (params) => squads.update(params),
     'squads.delete': (params) => squads.delete(params),
+    'runs.plan': (params) => squads.plan(params),
+    'runs.list': (params) => squads.listRuns(params),
     'runs.start': (params) => squads.start(params),
     'runs.get': (params) => squads.get(params),
     'runs.pause': (params) => squads.pause(params),

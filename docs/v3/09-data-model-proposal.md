@@ -442,7 +442,9 @@ CREATE TABLE approval_grants (
 
 ## 7. 团队（Squad）——现状（`010_squads`，迁移版本 7）
 
-实现使用稳定文本 ID、attempt、错误/结果与 `retry_of`；队长通过数据库 CHECK 强制 `readOnly`，服务层强制恰好一名队长和至少一名 develop 成员。`squad_runs` 的 `cancelRequested` 与 `cancelled` 分开，重启将运行暂停、活动工作失败、未启动工作保留可见待处理状态。可写工作由单进程调度器串行派发，只读工作可并行；实际 Agent CLI 必须通过可注入 `SquadRunner` 提供，默认 runner 显式失败，不伪造成功。
+实现使用稳定文本 ID、attempt、错误/结果与 `retry_of`；`runs.plan` 不引入持久表，而由任务/成员/模板投影确定性派生稳定 SHA-256 ID，`runs.list` 直接分页读取 `squad_runs`，重启恢复不依赖事件日志；队长通过数据库 CHECK 强制 `readOnly`，服务层强制恰好一名队长和至少一名 develop 成员。`squad_runs` 的 `cancelRequested` 与 `cancelled` 分开，重启将运行暂停、活动工作失败、未启动工作保留可见待处理状态。可写工作由单进程调度器串行派发，只读工作可并行；实际 Agent CLI 必须通过可注入 `SquadRunner` 提供，默认 runner 显式失败，不伪造成功。
+
+`runs.list` 的分页排序键是 `started_at DESC,id DESC`。**已知性能缺口（本切片不改迁移）**：`010_squads` 只为 `squad_runs(task_id,started_at DESC)` 建了索引，没有覆盖该排序键的索引，`EXPLAIN QUERY PLAN` 显示 `SCAN squad_runs` + `USE TEMP B-TREE FOR ORDER BY`；数据量大时应在后续迁移中补 `(started_at DESC,id DESC,state)` 类索引，而不是在查询层硬撑。目前查询已从参数化常量表达式改为按 status/cursor 的固定 SQL 分支（避免 `(?='' OR state=?)` 彻底阻断索引），但索引缺失时的规划结果同为表扫描 + 临时排序。
 
 ```sql
 CREATE TABLE squads (                       -- 预设（提案，011_squads）
