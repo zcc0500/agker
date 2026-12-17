@@ -1,25 +1,44 @@
 # 11 里程碑 WBS、依赖与出口标准
 
-> 状态：**M0 为现状（已完成，有证据）；M1–M8 全部为提案**。
-> 原则（任务书 §5）：每个里程碑 = 可运行、可演示、可验收的**完整增量**；禁止碎片化补丁；
-> 门禁红 = 未完成；不允许用「已知问题」掩盖核心缺陷。
+> 状态截至基线 `d7adb906f4f8cd2fdf1539de123fe76a1f891ac7`：M1/M2 后端、M3 会话+前端、M4 任务后端+前端、M5 团队后端、M6 capabilities/workspace 后端+前端，以及 M7b `runs.plan/list` 代码切片已交付；这些状态不代表完整 E2E 或目标环境验收。M7 Debian/FNPack 真实包交付与生命周期仍未确认，M8 未完成。
+> 原则：代码落地、自动化夹具通过、真实 Agent/供应商验证、Debian/FNPack 产物、真实 fnOS 验收是不同证据层级，不得互相替代。
 > 用例引用见 `10-acceptance-matrix.md`；表与迁移见 `09-data-model-proposal.md`；页面见 `06`；契约见 `08`。
 
 ## 0. 里程碑总表
 
+状态标签仅表示对应代码切片已经落地，不表示整份任务书的所有出口标准全部满足。证据按基线提交和下方“证据复核”核对。
+
 | 里程碑 | 名称 | 状态 | 依赖 | 出口标准（全部满足才算完成） |
 |---|---|---|---|---|
-| **M0** | 基座（Node22+TS、node:sqlite、路径保护、FPK 骨架、CI） | **现状** | — | `npm run verify` 通过；包检查自测 9/9；生命周期脚本 5 段通过 |
-| **M1** | 首启 + 设置中心骨架 + 认证 | 提案 | M0 | 空库首启可设口令并进入设置；`AC-SET-01..04`、`AC-SEC-01..02` 绿 |
-| **M2** | 模型服务商 / 路由 / Agent / 模板 | 提案 | M1 | `AC-PRV-01..04`、`AC-RT-01..03`、`AC-AGT-01..02`、`AC-TPL-01..03` 绿；首启第 2/3 步可走通 |
-| **M3** | 会话（流式/停止/历史/队列）+ 事件通道 | 提案 | M1、M2 | `AC-CHAT-01..07` 绿；`AC-E2E-02` 绿；重启后消息不丢（`AC-REL-01`） |
-| **M4** | 任务（看板/计划/执行/审批/验收） | 提案 | M3 | `AC-TASK-01..08`、`AC-E2E-06` 绿 |
-| **M5** | 团队（预设/运行/暂停恢复取消/重试收尾） | 提案 | M4 | `AC-SQ-01..09`、`AC-E2E-07` 绿 |
-| **M6** | 技能与 MCP / 工作区只读 | 提案 | M2 | `AC-WS-01..03` 绿；技能扫描与绑定、MCP 启停与绑定可用 |
-| **M7** | 打包与交付（FPK 0.2.0-1 + 内置 npm） | 提案 | M1（可在 M2 起并行） | `AC-PKG-01..06`、`AC-LIFE-01..04` 绿；产出 fpk+sha256+身份记录 |
-| **M8** | 全量验收与稳定性 | 提案 | M1–M7 | `scripts/acceptance.sh` 全绿（Linux）+ `AC-REL-01..05` + `AC-E2E-01..09` |
+| **M0** | 基座（Node22+TS、node:sqlite、路径保护、FPK 骨架、CI） | 基座代码已存在；本次 Windows verify 通过，非 Debian FPK 证明 | — | 真实 FPK 仍由 M7 证据判定 |
+| **M1** | 首启 + 设置中心骨架 + 认证 | 认证/设置后端已落地；前端首启/部分外观与设置页已接入，设置中心仍有占位 | M0 | 不代表规格内所有设置、安全、诊断页面完成 |
+| **M2** | 模型服务商 / 路由 / Agent / 模板后端 | 已落地；provider 仅 loopback 模型目录探测，Agent npm 测试不等于真实认证/推理 | M1 | 真实模型调用未验证；见 `docs/v3-known-limitations.md` |
+| **M3** | 会话（流式/停止/历史/队列）+ 事件通道 | 服务端与前端切片已落地；fake CLI 集成测试有历史通过记录 | M1、M2 | 真实 Agent CLI 账号/协议与供应商推理仍未验证 |
+| **M4** | 任务与审批后端 + 任务前端 | 任务状态机后端与列表/详情/关联会话/提交审批/验收返工页面已落地 | M3 | 不含规格全部任务能力；`tasks.start` 不执行 Agent |
+| **M5** | 团队后端 | 预设、运行状态机及 cleanup 后端已落地；生产 runner 默认 fail-closed | M4 | 真实多角色执行闭环未交付；界面为手动计划/派工 |
+| **M6** | capabilities/workspace 后端 + 技能/MCP/工作区前端 | 后端与对应前端切片已落地；本地技能扫描、受控 MCP、只读工作区 | M2 | 不表示工具自动获批或外部市场/远程 MCP 支持 |
+| **M7a** | 前端接入（历史子切片） | 已交付并有隔离浏览器 E2E 历史记录，见 `frontend-slice-validation.md` | M1–M6 | 不替代真实 Agent/FPK 验收 |
+| **M7b** | `runs.plan` / `runs.list` 与受限 runner 注入 | 已落地并有 RPC 合同测试；计划只读不执行，生产默认失败关闭 | M5 | 未交付生产真实多 Agent runner |
+| **M7** | Debian 12/FNPack 打包与真实交付 | **未确认完成**；本工单未执行 Debian/FNPack 容器产包，未确认交付产物 | M1（可并行） | 必须运行 `docker run --rm -v "$PWD":/work -w /work debian:12 bash /work/scripts/ci-fpk-debian12.sh`，核验 FPK/sha256/identity/npm 冒烟与生命周期；真机另测 |
+| **M8** | 全量验收与稳定性 | 未完成；`scripts/acceptance.sh` 不存在 | M1–M7 | 尚缺全量规格闭环、目标环境及真实 Agent/供应商验收 |
 
 关键路径：**M0 → M1 → M2 → M3 → M4 → M5 → M8**；M6 与 M7 可并行挂在 M2 之后。
+
+## 0.1 证据复核与剩余范围
+
+| 已落地切片 | 可核对证据 | 不可据此声称完成的部分 |
+|---|---|---|
+| M1 认证/设置后端 | `src/server/rpc.ts`、`src/server/http/server.test.ts`、`002_settings` 迁移；前端首启/外观见 `a80bcb3` | 权限/安全及关于/诊断设置页仍占位；设置分组重置 UI、导出配置、诊断与工具审批中心未完整接入 |
+| M2 providers/routes/templates/Agent npm 后端 | `0b85066`、`src/server/rpc.models.test.ts`、`rpc.agents.test.ts`、`agents/manager.test.ts` | CLI 版本检测与本地真实 tarball install/update/uninstall 不等于真实 Agent 认证；loopback `/models` 不等于推理 |
+| M3 会话服务端+前端 | `626966f`、`a80bcb3`、`src/server/rpc.chat.test.ts`、`tests/frontend-real-server-e2e.mjs` | `chat.setModel/setTemplate` 尚无 RPC；选择新会话模板只持久化 templateId；模板提示词送入 CLI、完整队列 UI、真实协议/账号仍未验收 |
+| M4 任务后端+前端 | `5793b23`、`93d68fe`、`src/server/rpc.tasks.test.ts`；实际迁移 `009_tasks` | `tasks.start` 返回 `execution:not_started`；实际执行经 chat，submit 要求新成功回合；没有计划/check_cmd/redo/cancel/reopen 完整规格能力；任务审批不等于工具审批 |
+| M5 squad 后端 | `6d0e6a4`、`src/server/squads/service.ts`、`rpc.squads.test.ts`；实际迁移 `010_squads` | 状态机在受控 runner 下测试；生产默认 runner 报 `No safe multi-agent runner configured`，不是真实多 Agent 闭环 |
+| M6 capabilities/workspace 后端+前端 | `2b4436c`、`93d68fe`、`src/server/rpc.capabilities.test.ts`；实际迁移 `011_capabilities_workspace` | 受控本地 Node stdio MCP/本地技能绑定/只读工作区，不是工具执行、远程 HTTP MCP 或任意主机目录访问；工作区设置入口仍占位，实际管理在工作区页 |
+| M7b reads/受限注入 | `d7adb90` 的 `runs.plan/list`、`src/server/http/server.ts` 与 `rpc.squads.test.ts` | plan 不落库不调 runner；list 后端可重启恢复，当前前端尚未调用这两个方法。显式进程内注入仅 loopback，不是公共 runner 配置或真实 Agent 执行 |
+
+本轮仅文档更新，未更改上述实现或用例。2026-12-18 在 Windows Node v26.15.0 运行 `node scripts/verify.mjs` 退出 0：8/8 步、96/96 单测、包检查器自测 9/9、DB/path smoke 15/15；日志在 `%TEMP%\agker-v3-docs-verify-20261218.log`。浏览器双版本历史结果及隔离边界见 `frontend-slice-validation.md`；本轮未重跑浏览器、Node 22 或 Debian/FNPack。
+
+下列各节保留**原规格工作清单和目标出口标准**，不是逐行完成声明；迁移编号、RPC 名称与页面状态以本节代码证据和 §0 现状为准。尤其不能把 M7a/M7b 的子切片名误读为 **M7 FPK 已完成**。仍需按 `06`–`10` 逐项比对缺失能力（设置深链/字段搜索、顶栏聚合、工具审批/审计、任务计划与 check、团队真实执行、目录选择器、重启与移动端专项）；`12-spec-gaps.md` 中的建议默认不是验收通过或已裁决证明。
 
 ## 1. M0 基座（现状）
 
@@ -33,9 +52,9 @@
 | M0-06 | FPK 结构与 npm/npx shim、包检查、生命周期脚本 | `fpk/build.sh`、`scripts/package-check.mjs`、`lifecycle-test.sh` |
 | M0-07 | CI（syntax → unit → fpk → e2e，fail-closed，`contents: read`） | `.github/workflows/agker-v3-fpk.yml` |
 
-出口标准已达成（`01`–`05` 文档记载；本阶段不重复跑门禁，除非要复核）。**M0 不代表任何业务功能可用。**
+基座目录、构建及 CI 代码已存在。本次 Windows Node v26.15.0 `node scripts/verify.mjs` 退出 0（96/96 单测、包检查 9/9、DB/path smoke 15/15、服务端 smoke）；这只验证本机门禁，不证明 Debian/FNPack 产包。**M0 不代表 FPK 真实交付或完整业务验收。**
 
-## 2. M1 首启 + 设置骨架 + 认证
+## 2. M1 首启 + 设置骨架 + 认证（后端已落地；前端部分接入）
 
 | 工作项 | 描述 | 交付物 | 依赖 |
 |---|---|---|---|
@@ -50,7 +69,7 @@
 
 出口：`AC-SET-01..04`、`AC-SEC-01..02` 绿；`AC-E2E-03`（搜索/保存/回读）绿；空库首启能设口令并停在「还差 2 步」的诚实状态。
 
-## 3. M2 服务商 / 路由 / Agent / 模板
+## 3. M2 服务商 / 路由 / Agent / 模板（后端切片已落地）
 
 | 工作项 | 描述 | 交付物 | 依赖 |
 |---|---|---|---|
@@ -66,7 +85,7 @@
 出口：`AC-PRV-01..04`、`AC-RT-01..03`、`AC-AGT-01..02`、`AC-TPL-01..03` 绿；首启第 2、3 步真实可完成；
 `AC-E2E-04`、`AC-E2E-05` 绿。
 
-## 4. M3 会话 + 事件通道
+## 4. M3 会话 + 事件通道（后端与前端切片已落地）
 
 | 工作项 | 描述 | 交付物 | 依赖 |
 |---|---|---|---|
@@ -81,7 +100,7 @@
 
 出口：`AC-CHAT-01..07`、`AC-REL-01..03`、`AC-E2E-02`、`AC-E2E-09` 绿；60 秒首条消息在 M1/M2 就绪后成立（`AC-E2E-01` 全绿）。
 
-## 5. M4 任务
+## 5. M4 任务（后端与前端切片已落地，非全量任务规格）
 
 | 工作项 | 描述 | 依赖 |
 |---|---|---|
@@ -93,7 +112,7 @@
 
 出口：`AC-TASK-01..08`、`AC-E2E-06` 绿。
 
-## 6. M5 团队
+## 6. M5 团队（后端已落地，真实 runner 未交付）
 
 | 工作项 | 描述 | 依赖 |
 |---|---|---|
@@ -106,7 +125,7 @@
 
 出口：`AC-SQ-01..09`、`AC-E2E-07` 绿；**收尾死锁**（v2 的失败）必须有专门回归用例，连续失败 3 次后仍能收尾。
 
-## 7. M6 技能与 MCP / 工作区
+## 7. M6 技能与 MCP / 工作区（后端与前端切片已落地）
 
 | 工作项 | 描述 | 依赖 |
 |---|---|---|
@@ -118,7 +137,9 @@
 
 出口：`AC-WS-01..03` 绿；技能可扫描并绑定；MCP 可启停并绑定。
 
-## 8. M7 打包与交付
+## 8. M7 打包与交付（未确认完成）
+
+此处的 M7 只指 Debian/FNPack 真实 FPK 交付；M7a 前端接入与 M7b 只读规划/历史 RPC 均不能关闭此里程碑。现存脚本、包检查合成样本与本机 verify 不是 FPK 产物或目标生命周期证据。容器复现命令及预期交付物见 §0 和 `../v3-known-limitations.md`；本工单未运行容器以免与并行 FPK 构建争用工作区。
 
 | 工作项 | 描述 | 依赖 |
 |---|---|---|

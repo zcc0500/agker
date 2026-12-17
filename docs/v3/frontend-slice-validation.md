@@ -87,4 +87,20 @@ Playwright 1.66.0 默认期望 Chromium 1259，但机器缓存的可执行浏览
 - Node 22.24.0：`npm run build`、`npm test`（85/85）、`npm run verify`（8/8）、`node tests/frontend-real-server-e2e.mjs` 均退出 0；E2E 使用本机 Chromium 1255 与隔离 npm CLI。
 - Node 26.15.0：`npm run build`、`npm test`（85/85）、`npm run verify`（8/8）、`npm run test:web`、`git diff --check` 均退出 0；E2E 用相同 Chromium 1255。
 - 截图位于忽略目录 `test-results/agker-e2e-desktop.png` 和 `test-results/agker-e2e-mobile.png`，为最后一次通过的浏览器运行输出；测试结果 JSON 报告 `browserErrors: 0`、`secretAbsentFromDOM: true`。无截图、日志、临时 DB 或凭据文件纳入 Git。
-- 未完成/非验收：M5 端到端 pause→resume、cancel、retry/close/finish 在该 UI 上无法用真实成功执行 runner 验证，因为服务端 HTTP bootstrap 未暴露注入 fake runner 的配置，且生产默认 runner fail-closed；服务端单测覆盖 runner 注入状态机。前端运行历史恢复也因缺少 `runs.list` RPC 无法实现。不得宣称 M5 自动规划/真实多 Agent 执行闭环已完成。
+- 当时未完成/非验收（截至 2026-12-17）：M5 端到端控制路径无法用真实成功执行 runner 验证，生产默认 runner fail-closed；历史列表 RPC 尚无。后续 `d7adb90` 增加只读 `runs.plan` / `runs.list` 和仅 loopback 进程内 runner 注入，但**没有**交付生产 runner、真实多 Agent 执行，也未接入前端运行历史列表。
+
+## M7b 之后的状态校正（基线 d7adb906f4f8cd2fdf1539de123fe76a1f891ac7）
+
+- M7a 的任务、技能/MCP、工作区前端接入证据见上方；对应后端切片提交为 `5793b23`（任务）、`6d0e6a4`（squad）、`2b4436c`（capabilities/workspace）、`93d68fe`（前端）。M1/M2/M3 前端与后端提交索引见 `docs/v3/11-milestones-wbs.md` §0.1。提交与源码只能证明代码/测试切片存在，不等于全量用户流程验收。
+- `d7adb90` 增加 `runs.plan`（确定性只读 plan，不创建 run、不调用 runner）和 `runs.list`（分页/状态过滤/重启后读取），另有限制为 loopback 的显式进程内 runner 注入。生产默认 runner 仍失败关闭，前端仍要求手动计划与派工，尚未消费 `runs.list` 恢复历史。
+- 按照本地真实服务端 + 隔离 AGKER_HOME + fake CLI/provider 的浏览器测试复现（Windows PowerShell）：
+
+  ```powershell
+  npm ci
+  npm run build
+  npm run test:web
+  ```
+
+  也可用记录中的具体入口 `node tests/frontend-real-server-e2e.mjs`。测试会生成临时假 Agent 包、loopback fake provider 与独立临时数据；不验证真实模型推理、真实 Agent 账号或生产 squad runner。本次文档收口未重跑浏览器 E2E，历史双版本结果与截图路径在上文，退出码/日志细节应以当次运行重新采集。
+- 本次只重跑 `node scripts/verify.mjs`：Windows Node v26.15.0，退出码 0（8/8 步、96/96 单测、包检查器 9/9、DB/path smoke 15/15）。没有重跑 Node 22、浏览器、Debian 12/FNPack；这一结果不补足 M7 产包或真机验收。
+- 全局限制仍是：真实供应商推理未验证；Debian/FNPack FPK 产物/sha256/identity 与真实 fnOS 安装升级卸载不在本记录的已验证证据中。
