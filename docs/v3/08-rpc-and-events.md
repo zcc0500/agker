@@ -174,12 +174,13 @@ POST /api/rpc                    WS /ws
 
 | 方法 | 用途 | 幂等 | 事件 |
 |---|---|---|---|
-| `skills.scan` | 扫描本地技能目录（返回候选与冲突） | 键 | `skills.changed` |
-| `skills.list` | 已登记技能 + 绑定的 Agent | 读 | — |
-| `skills.bind` / `skills.unbind` | 绑定到 Agent | 键 | `skills.bound` |
-| `mcp.list` / `mcp.create` / `mcp.update` / `mcp.delete` | MCP 服务器管理（stdio/http） | 键 | `mcp.changed` |
-| `mcp.test` | 连接探测（`jobId` + 结果事件） | 键 | `mcp.test` |
-| `mcp.bind` / `mcp.unbind` | 分配给 Agent | 键 | `mcp.bound` |
+| `skills.scan` | 扫描 `<AGKER_HOME>/skills` 本地目录，可用 `path` 限定其下子目录；仅读取普通目录内 UTF-8 `SKILL.md`，跳过隐藏项/依赖/符号链接/二进制/无效项；同名技能标 `conflict` | 键 | `skills.changed` |
+| `skills.list` | 已登记技能、指纹、扫描状态与绑定的 Agent | 读 | — |
+| `skills.bind` / `skills.unbind` | 绑定到已登记 Agent；幂等绑定/解绑，不执行技能内容 | 键 | `skills.bound` |
+| `mcp.list` / `mcp.create` / `mcp.update` / `mcp.delete` | 受控本地 MCP：只允许使用当前 Node 的 stdio 脚本，脚本固定在 `<AGKER_HOME>/mcp`；远程 HTTP、shell、任意可执行文件及危险 node 参数拒绝 | 键 | `mcp.changed` |
+| `mcp.start` / `mcp.stop` | 启动受限环境的本地子进程、执行 JSON-RPC initialize 握手或强制停止；启动失败/超时明确记录为 `failed`，重启不自动重放进程 | 键 | `mcp.changed` |
+| `mcp.test` | 只读当前状态/握手检查；不发起远端连接、不自动启动、不调用工具 | 读 | — |
+| `mcp.bind` / `mcp.unbind` | 分配给已登记 Agent；绑定不启动服务器、不改变任何工具审批 | 键 | `mcp.bound` |
 
 ### 3.8 `squads` / `runs`
 
@@ -233,9 +234,10 @@ POST /api/rpc                    WS /ws
 
 | 方法 | 用途 | 幂等 | 事件 |
 |---|---|---|---|
-| `workspace.projects.list` / `add` / `remove` | 项目根管理（路径经 `resolveWithin` 校验） | 读/键 | `workspace.changed` |
-| `workspace.tree` / `workspace.readFile` | 只读文件树与预览（路径必过越界校验） | 读 | — |
-| `workspace.git.status` / `workspace.git.diff` | 只读 Git 状态与差异 | 读 | — |
+| `workspace.roots.list` / `workspace.roots.add` / `workspace.roots.remove` | 管理 `<AGKER_HOME>/workspaces` 下的工作区根目录；只接纳现存普通目录，删除仍有关联项目的 root 会拒绝 | 读/键 | `workspace.changed` |
+| `workspace.projects.list` / `workspace.projects.add` / `workspace.projects.remove` | 项目登记在活动 workspace root 下；移除为软删除，项目路径经 `resolveWithin` 校验 | 读/键 | `workspace.changed` |
+| `workspace.tree` / `workspace.readFile` | 只读文件树/UTF-8 预览；跳过隐藏项、`.git`、设备与符号链接；深度 20、树项 2000；文件上限 256 KiB | 读 | — |
+| `workspace.git.status` / `workspace.git.diff` | 固定参数调用 Git 只读子命令；要求 Git 根目录精确等于登记项目根，Git 元数据不得越界；无外部 diff/textconv，禁 optional locks；超时 5s、stdout/stderr 上限 1 MiB | 读 | — |
 | `audit.list` | 操作审计（分页、可按类型/时间过滤） | 读 | — |
 
 路径越界的错误码与判定规则见 `03-paths-and-home.md`（**现状**，已实现并有测试）。
@@ -420,4 +422,4 @@ workspace.changed
 | `chat.list/get/create/rename/delete/send/queue/stop/subscribe/queue.*` | **现状（M3 服务端）**：RPC+真实 HTTP/WS 假 adapter 契约测试；CLI JSONL 流解析已提供。会话模型/模板切换及 UI 尚未实现 |
 | `tasks.*`（见 §3.11） | **现状（M4 后端切片）**，未接任务 UI |
 | `squads.*` / `runs.*` / `works.answer` | **现状（M5 服务端纵切片）**；运行器可注入，默认失败关闭，不接真实 Agent CLI，也未接 UI |
-| `skills.*` / `mcp.*` / `workspace.*` / `audit.list` | 未实现 |
+| `skills.*` / `mcp.*` / `workspace.*` | **现状（M6 后端纵切片）**：仅本地技能目录 + 受控 Node stdio MCP + `<AGKER_HOME>/workspaces` 内项目；文件树/预览/Git 为只读，不接外部市场、远程 HTTP MCP、工具执行或前端 UI |

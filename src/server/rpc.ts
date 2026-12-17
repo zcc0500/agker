@@ -5,6 +5,7 @@ import { createAgentManager } from './agents/manager.js';
 import { ChatRuntime, type ChatAdapter } from './chat/runtime.js';
 import { TaskService } from './tasks/service.js';
 import { SquadService, type SquadRunner } from './squads/service.js';
+import { createCapabilityService } from './capabilities/service.js';
 import { TLSSocket } from 'node:tls';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { AgkerError, isAgkerError } from '../shared/errors.js';
@@ -27,14 +28,14 @@ const DEFAULT_SETTINGS: Record<string, { value: unknown; effect: 'immediate' | '
   'appearance.language': { value: 'zh-CN', effect: 'immediate' },
   'security.approval.default': { value: 'ask', effect: 'immediate' },
 };
-const READ_METHODS = new Set(['system.hello', 'auth.status', 'settings.get', 'providers.list', 'providers.job', 'routes.get', 'agents.list', 'agents.job', 'templates.list', 'chat.list', 'chat.get', 'chat.subscribe', 'tasks.list', 'tasks.get', 'squads.list', 'runs.get']);
+const READ_METHODS = new Set(['system.hello', 'auth.status', 'settings.get', 'providers.list', 'providers.job', 'routes.get', 'agents.list', 'agents.job', 'templates.list', 'chat.list', 'chat.get', 'chat.subscribe', 'tasks.list', 'tasks.get', 'squads.list', 'runs.get', 'skills.list', 'mcp.list', 'mcp.test', 'workspace.roots.list', 'workspace.projects.list', 'workspace.tree', 'workspace.readFile', 'workspace.git.status', 'workspace.git.diff']);
 const PUBLIC_METHODS = new Set(['system.hello', 'auth.status']);
-const MUTATING_METHODS = new Set(['auth.password.set', 'auth.login', 'auth.logout', 'auth.sessions.revoke', 'settings.set', 'settings.reset', 'providers.create', 'providers.update', 'providers.delete', 'providers.setSecret', 'providers.clearSecret', 'providers.test', 'providers.fetchModels', 'routes.set', 'templates.create', 'templates.update', 'templates.duplicate', 'templates.delete', 'templates.bind', 'templates.unbind', 'agents.detect', 'agents.install', 'agents.update', 'agents.uninstall', 'agents.setDefaultTemplate', 'chat.create', 'chat.rename', 'chat.delete', 'chat.send', 'chat.queue', 'chat.stop', 'chat.queue.release', 'chat.queue.cancel', 'chat.queue.move', 'tasks.create', 'tasks.update', 'tasks.start', 'tasks.submit', 'tasks.decide', 'tasks.complete', 'tasks.delete', 'squads.create', 'squads.update', 'squads.delete', 'runs.start', 'runs.pause', 'runs.resume', 'runs.cancel', 'runs.retryWork', 'runs.closeWork', 'runs.finish', 'works.answer']);
+const MUTATING_METHODS = new Set(['auth.password.set', 'auth.login', 'auth.logout', 'auth.sessions.revoke', 'settings.set', 'settings.reset', 'providers.create', 'providers.update', 'providers.delete', 'providers.setSecret', 'providers.clearSecret', 'providers.test', 'providers.fetchModels', 'routes.set', 'templates.create', 'templates.update', 'templates.duplicate', 'templates.delete', 'templates.bind', 'templates.unbind', 'agents.detect', 'agents.install', 'agents.update', 'agents.uninstall', 'agents.setDefaultTemplate', 'chat.create', 'chat.rename', 'chat.delete', 'chat.send', 'chat.queue', 'chat.stop', 'chat.queue.release', 'chat.queue.cancel', 'chat.queue.move', 'tasks.create', 'tasks.update', 'tasks.start', 'tasks.submit', 'tasks.decide', 'tasks.complete', 'tasks.delete', 'squads.create', 'squads.update', 'squads.delete', 'runs.start', 'runs.pause', 'runs.resume', 'runs.cancel', 'runs.retryWork', 'runs.closeWork', 'runs.finish', 'works.answer', 'skills.scan', 'skills.bind', 'skills.unbind', 'mcp.create', 'mcp.update', 'mcp.delete', 'mcp.start', 'mcp.stop', 'mcp.bind', 'mcp.unbind', 'workspace.roots.add', 'workspace.roots.remove', 'workspace.projects.add', 'workspace.projects.remove']);
 const SETTINGS_KEY = /^[a-z][a-zA-Z0-9]*(?:\.[a-zA-Z][a-zA-Z0-9]*)+$/;
 
-export interface RpcServiceOptions { db: AgkerDatabase; host: string; dataDir?: string; home?: string; nodePath?: string; npmPath?: string; npmRegistry?: string; npmTimeoutMs?: number; startedAt: string; version: string; now?: () => Date; chatAdapter?: ChatAdapter; squadRunner?: SquadRunner; onEvents?: (events: EventRecord[]) => void }
+export interface RpcServiceOptions { db: AgkerDatabase; host: string; dataDir?: string; home?: string; nodePath?: string; npmPath?: string; npmRegistry?: string; npmTimeoutMs?: number; gitTimeoutMs?: number; mcpTimeoutMs?: number; startedAt: string; version: string; now?: () => Date; chatAdapter?: ChatAdapter; squadRunner?: SquadRunner; onEvents?: (events: EventRecord[]) => void }
 export interface EventRecord { seq: number; at: string; name: string; aggregateKind: string; aggregateId: string; aggregateSeq: number; epoch: number; topic: string; payload: unknown }
-export interface RpcService { handle(req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void>; sessionFrom(req: IncomingMessage): Session | null; hasPassword(): boolean }
+export interface RpcService { handle(req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void>; sessionFrom(req: IncomingMessage): Session | null; hasPassword(): boolean; close(): Promise<void> }
 
 export function createRpcService(options: RpcServiceOptions): RpcService {
   const { db } = options;
@@ -51,6 +52,9 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
   const tasks = new TaskService({ db, ...(options.now ? { now: options.now } : {}), emit: (name, id, payload) => insertEvent(name, 'task', id, payload) });
   const squads = new SquadService({ db, ...(options.now ? { now: options.now } : {}), ...(options.squadRunner ? { runner: options.squadRunner } : {}), emit: (name, id, payload) => { const kind=name === 'squads.changed' ? 'squad' : name === 'work.state' ? 'work' : 'run'; if(commandActive) insertEvent(name,kind,id,payload); else { const event=writeEvent(name,kind,id,payload); queueMicrotask(()=>{options.onEvents?.([event]);db.prepare("UPDATE outbox SET state='done',updated_at=? WHERE kind='event.broadcast' AND json_extract(payload_json,'$.seq')=?").run(now().toISOString(),event.seq);}); } } });
   squads.reconcile();
+  let activeSessionId: string | null = null;
+  const capabilities = options.home ? createCapabilityService({ db, home: options.home, ...(options.now ? { now: options.now } : {}), ...(options.mcpTimeoutMs === undefined ? {} : { mcpTimeoutMs: options.mcpTimeoutMs }), ...(options.gitTimeoutMs === undefined ? {} : { gitTimeoutMs: options.gitTimeoutMs }), emit: (name, kind, aggregateId, payload) => { if (commandActive) insertEvent(name, kind, aggregateId, payload); else emitAsyncEvent(name, kind, aggregateId, payload); }, audit: (action, subject, details = {}) => audit(action, subject, details, activeSessionId, action.startsWith('workspace.') ? 'project' : action.startsWith('skills.') ? 'skill' : 'mcp') }) : null;
+  function requireCapabilities(): ReturnType<typeof createCapabilityService> { if (!capabilities) throw new AgkerError('AGKER_CONFIG_INVALID', '能力服务不可用：未配置工作区根目录', { hint: '启动时设置 AGKER_HOME 为绝对路径后重试。' }); return capabilities; }
   const strandedEvents=db.prepare("SELECT id,payload_json FROM outbox WHERE kind='event.broadcast' AND state IN ('pending','running') ORDER BY created_at,id").all() as Array<{id:string;payload_json:string}>;
   for(const row of strandedEvents){try{const event=JSON.parse(row.payload_json) as EventRecord;options.onEvents?.([event]);db.prepare("UPDATE outbox SET state='done',updated_at=? WHERE id=?").run(now().toISOString(),row.id);}catch{db.prepare("UPDATE outbox SET state='failed',attempts=attempts+1,last_error='事件格式不可恢复',updated_at=? WHERE id=?").run(now().toISOString(),row.id);}}
   function requireAgents(): ReturnType<typeof createAgentManager> { if (agents === null) throw new AgkerError('AGKER_CONFIG_INVALID', 'Agent 管理不可用：未配置 AGKER_HOME', { hint: '启动时设置 AGKER_HOME 为绝对路径后重试。' }); return agents; }
@@ -124,6 +128,29 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
     'runs.closeWork': (params) => squads.closeWork(params),
     'runs.finish': (params) => squads.finish(params),
     'works.answer': (params) => squads.answer(params),
+    'skills.scan': (params) => requireCapabilities().skillScan(params),
+    'skills.list': () => requireCapabilities().skillList(),
+    'skills.bind': (params) => requireCapabilities().skillBind(params),
+    'skills.unbind': (params) => requireCapabilities().skillUnbind(params),
+    'mcp.list': () => requireCapabilities().mcpList(),
+    'mcp.create': (params) => requireCapabilities().mcpCreate(params),
+    'mcp.update': (params) => requireCapabilities().mcpUpdate(params),
+    'mcp.delete': (params) => requireCapabilities().mcpDelete(params),
+    'mcp.start': (params) => requireCapabilities().mcpStart(params),
+    'mcp.stop': (params) => requireCapabilities().mcpStop(params),
+    'mcp.test': (params) => requireCapabilities().mcpTest(params),
+    'mcp.bind': (params) => requireCapabilities().mcpBind(params),
+    'mcp.unbind': (params) => requireCapabilities().mcpUnbind(params),
+    'workspace.roots.list': () => requireCapabilities().workspaceRootsList(),
+    'workspace.roots.add': (params) => requireCapabilities().workspaceRootAdd(params),
+    'workspace.roots.remove': (params) => requireCapabilities().workspaceRootRemove(params),
+    'workspace.projects.list': () => requireCapabilities().projectsList(),
+    'workspace.projects.add': (params) => requireCapabilities().projectAdd(params),
+    'workspace.projects.remove': (params) => requireCapabilities().projectRemove(params),
+    'workspace.tree': (params) => requireCapabilities().tree(params),
+    'workspace.readFile': (params) => requireCapabilities().readFile(params),
+    'workspace.git.status': (params) => requireCapabilities().gitStatus(params),
+    'workspace.git.diff': (params) => requireCapabilities().gitDiff(params),
   };
 
   function hasPassword(): boolean { return db.prepare("SELECT 1 FROM auth_secrets WHERE id='password'").get() !== undefined; }
@@ -384,7 +411,9 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
       if (MUTATING_METHODS.has(method)) checkCsrf({req,res,session,db,now});
       const params = (envelope.params ?? {}) as Record<string,unknown>;
       const write = !READ_METHODS.has(method);
-      if ((method.startsWith('chat.') || method.startsWith('tasks.') || method.startsWith('providers.') || method.startsWith('routes.') || method.startsWith('agents.') || method.startsWith('templates.') || method.startsWith('squads.') || method.startsWith('runs.') || method.startsWith('works.')) && session?.role !== 'owner') throw new AgkerError('AGKER_AUTH_FORBIDDEN', '此操作仅限所有者', { hint: '使用所有者会话重试。' });
+      // viewer 预留为「只读会话 + 只读工作区」：M6 的工作区读方法对 viewer 开放，工作区写方法仍仅限 owner。
+      const ownerOnly = method.startsWith('chat.') || method.startsWith('tasks.') || method.startsWith('providers.') || method.startsWith('routes.') || method.startsWith('agents.') || method.startsWith('templates.') || method.startsWith('squads.') || method.startsWith('runs.') || method.startsWith('works.') || method.startsWith('skills.') || method.startsWith('mcp.') || (method.startsWith('workspace.') && write);
+      if (ownerOnly && session?.role !== 'owner') throw new AgkerError('AGKER_AUTH_FORBIDDEN', '此操作仅限所有者', { hint: '使用所有者会话重试。' });
       const key = envelope.idempotencyKey;
       if (write && (typeof key !== 'string' || key.length < 8 || key.length > 200)) throw badParams('写入方法需要 idempotencyKey（8–200 字符）');
       if (typeof params.apiKey === 'string' && params.apiKey && method.startsWith('providers.') && [key, params.name, params.baseUrl, params.id].some(value => typeof value === 'string' && value.includes(params.apiKey as string))) throw badParams('请只在密钥字段填写密钥。');
@@ -402,11 +431,12 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
       const ctx={req,res,session,db,now};
       if (commandActive) throw new AgkerError('AGKER_STATE_CONFLICT','服务端正在处理另一条命令，请重试',{hint:'稍后重试；事件与写入由单写者串行处理。'});
       commandActive=true;
+      activeSessionId = ctx.session?.id ?? null;
       ownsCommand = true;
       pendingEvents = [];
       let result: unknown;
       let receiptWritten=false;
-      if (write && (method.startsWith('chat.') || method.startsWith('tasks.') || method.startsWith('squads.') || method.startsWith('runs.') || method.startsWith('works.'))) {
+      if (write && (method.startsWith('chat.') || method.startsWith('tasks.') || method.startsWith('squads.') || method.startsWith('runs.') || method.startsWith('works.') || method.startsWith('skills.') || method.startsWith('mcp.') || method.startsWith('workspace.'))) {
         result=db.immediate(()=>{
           const value=handler(params,ctx);
           if (value instanceof Promise) throw new AgkerError('AGKER_INTERNAL','会话、任务与团队命令不得在写事务中等待异步操作',{hint:'这是服务端实现错误，请更新后重试。'});
@@ -425,19 +455,21 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
       if(write && !receiptWritten) db.immediate(()=>db.prepare('INSERT INTO mutation_receipts(idempotency_key,method,payload_hash,state,result_json,created_at) VALUES(?,?,?,\'done\',?,?)').run(String(key),method,payloadHash,JSON.stringify(result),now().toISOString()));
       options.onEvents?.(pendingEvents);
       commandActive=false;
+      activeSessionId = null;
       for (const seq of emitted) db.prepare("UPDATE outbox SET state='done',updated_at=? WHERE kind='event.broadcast' AND json_extract(payload_json,'$.seq')=?").run(now().toISOString(),seq);
       pendingEvents = [];
       send(res,200,{id,ok:true,result,emitted});
     } catch(error) {
       if (ownsCommand) {
         commandActive=false;
+        activeSessionId = null;
         pendingEvents=[];
       }
       const normalized=isAgkerError(error)?error:new AgkerError('AGKER_INTERNAL','服务端未能处理请求',{hint:'稍后重试；若问题持续，请查看服务端日志。'});
       send(res,normalized.status,{id,ok:false,error:normalized.toJSON()});
     }
   }
-  return {handle,sessionFrom,hasPassword};
+  return {handle,sessionFrom,hasPassword,close:async()=>{await capabilities?.close();}};
 }
 
 function send(res:ServerResponse,status:number,payload:unknown):void { const text=JSON.stringify(payload); res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','content-length':String(Buffer.byteLength(text))});res.end(text); }

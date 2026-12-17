@@ -108,9 +108,12 @@
 
 | ID | 用例 | 断言 | 证据 |
 |---|---|---|---|
-| `AC-WS-01` | 只读预览 | `workspace.readFile` 返回内容；不允许写接口（V1 只读） | 方法表比对 |
-| `AC-WS-02` | Git 只读 | `git.status` / `git.diff` 返回状态与差异；无任何写 Git 的 RPC | 方法表 |
-| `AC-WS-03` | 路径保护 | 同 `AC-SEC-05`，另加「允许根不存在时给具名错误」 | 反例 |
+| `AC-WS-01` | 只读预览 | `workspace.tree/readFile` 只读；拒绝绝对路径、盘符、`..`、跨平台设备名、符号链接、目录/设备、二进制、非 UTF-8 与 >256 KiB 文件；树深≤20、≤2000 项 | `rpc.capabilities.test.ts` |
+| `AC-WS-02` | Git 只读 | status/diff 固定 Git 子命令、不走外部 diff/textconv/optional locks；仓库 root 必须等于项目根，Git 元数据不可越界；验证 Git index 不变、超时与 1 MiB 输出上限 | `rpc.capabilities.test.ts` |
+| `AC-WS-03` | 根/项目持久化 | root/project 添加/读取/移除及重启回读；缺失路径、越界 root、被引用 root 删除均有具名错误 | `rpc.capabilities.test.ts` |
+| `AC-EXT-01` | 本地技能扫描 | 忽略隐藏目录、依赖、无效/二进制 SKILL.md 与 symlink；重复名称标 `conflict`；已登记目录删除后标 `missing`；绑定/解绑与重启持久化 | `rpc.capabilities.test.ts` |
+| `AC-EXT-02` | MCP 受控生命周期 | 仅本地 Node stdio 脚本；shell/远程 HTTP/外逃参数拒绝；JSON-RPC initialize 后才 `running`；重复 start/stop 幂等，失败/超时/重启状态如实恢复，绑定不授权工具 | `rpc.capabilities.test.ts` |
+| `AC-EXT-03` | RPC 安全原子性 | 未登录/非 owner、CSRF、跨源拒绝；幂等冲突；审计含会话；projection/event/outbox/receipt/audit 同事务回滚 | `rpc.capabilities.test.ts` |
 
 ### 2.8 恢复与可靠性
 

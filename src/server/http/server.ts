@@ -116,6 +116,7 @@ export async function startServer(deps: ServerDeps): Promise<AgkerServer> {
       return hub.clientCount;
     },
     async close() {
+      await rpc.close();
       await hub.close();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());

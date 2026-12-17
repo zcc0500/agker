@@ -18,7 +18,9 @@
 | `agent_jobs` | `003_models_templates` | 现状 | npm 安装/更新/卸载 job：`state`、`progress_json`、`output_tail`、错误码与起止时间 |
 | `conversations` / `conversation_stages` / `chat_runs` / `chat_items` / `chat_queue` | `007_conversations` | 现状（M3） | 会话元数据、路由 pin、运行状态、消息投影与有界队列 |
 | `outbox` | `008_events_outbox` | 现状（M3） | 事件广播待办；事件本身与幂等回执沿用 `002_settings` 表 |
-| `tasks` / `task_approvals` | `009_tasks` | 现状（M4 后端切片） | 任务状态、会话关联与单一待审批记录；迁移登记版本为 6（版本按当前已发布迁移数组顺序递增） |
+| `tasks` / `task_approvals` | `009_tasks` | 现状（M4 后端切片） | 任务状态、会话关联与单一待审批记录；迁移版本 6 |
+| `squads` / `squad_members` / `squad_runs` / `squad_works` | `010_squads` | 现状（M5） | 迁移版本 7 |
+| `skills` / `agent_skills` / `mcp_servers` / `agent_mcp` / `workspace_roots` / `projects` | `011_capabilities_workspace` | 现状（M6） | 本地技能目录指纹、受控 MCP stdio 进程状态/绑定、工作区根/项目；迁移版本 8 |
 
 迁移接口与事务规则以 `docs/v3/02-data-model.md` 为准（`STRICT` 表、`BEGIN IMMEDIATE`、SAVEPOINT 嵌套、
 checksum 校验、`AGKER_DB_SCHEMA_AHEAD` 拒绝降级）。`migrate()` / `rollback()` / `schemaStatus()`
@@ -219,53 +221,35 @@ CREATE UNIQUE INDEX ux_template_default ON agent_template_bindings (agent_id) WH
 
 **多模板绑定**是任务书 §1 的硬要求：一个 Agent 可持有多个模板（多行），其中一行 `is_default=1`。
 
-### 4.3 `skills` / `mcp_servers` / 绑定表（提案，`006_skills_mcp`）
+### 4.3 `skills` / `mcp_servers` / 绑定表（现状，`011_capabilities_workspace`）
 
 ```sql
 CREATE TABLE skills (
-  id         TEXT PRIMARY KEY,
-  name       TEXT NOT NULL,
-  source_kind TEXT NOT NULL CHECK (source_kind IN ('local','git')),
-  path       TEXT NOT NULL,                -- 本地目录（相对允许根）或 git 仓库标识
-  revision   TEXT,                         -- git commit 或目录指纹
-  state      TEXT NOT NULL CHECK (state IN ('ready','missing','conflict')) DEFAULT 'missing',
-  scanned_at TEXT NOT NULL,
-  UNIQUE (source_kind, path)
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+  fingerprint TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('ready','missing','conflict')),
+  scanned_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 ) STRICT;
-
 CREATE TABLE agent_skills (
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
-  enabled  INTEGER NOT NULL CHECK (enabled IN (0,1)) DEFAULT 1,
-  PRIMARY KEY (agent_id, skill_id)
+  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)) DEFAULT 1,
+  created_at TEXT NOT NULL, PRIMARY KEY(agent_id,skill_id)
 ) STRICT;
-
 CREATE TABLE mcp_servers (
-  id        TEXT PRIMARY KEY,
-  name      TEXT NOT NULL,
-  transport TEXT NOT NULL CHECK (transport IN ('stdio','http')),
-  command   TEXT, args_json TEXT, url TEXT,
-  enabled   INTEGER NOT NULL CHECK (enabled IN (0,1)) DEFAULT 1,
-  last_test_at TEXT, last_test_ok INTEGER CHECK (last_test_ok IN (0,1)), last_test_error TEXT,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT,
-  CHECK ((transport='stdio' AND command IS NOT NULL) OR (transport='http' AND url IS NOT NULL))
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, command TEXT NOT NULL, args_json TEXT NOT NULL DEFAULT '[]', cwd TEXT,
+  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)) DEFAULT 0,
+  state TEXT NOT NULL CHECK(state IN ('stopped','starting','running','failed')) DEFAULT 'stopped',
+  error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
 ) STRICT;
-
-CREATE TABLE mcp_secrets (                 -- 与 provider_secrets 同样的加密方案
-  server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
-  field     TEXT NOT NULL,                 -- 'env:FOO' | 'header:Authorization'
-  cipher BLOB NOT NULL, iv BLOB NOT NULL, tag BLOB NOT NULL, key_version INTEGER NOT NULL DEFAULT 1,
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (server_id, field)
-) STRICT;
-
 CREATE TABLE agent_mcp (
-  agent_id  TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
-  enabled   INTEGER NOT NULL CHECK (enabled IN (0,1)) DEFAULT 1,
-  PRIMARY KEY (agent_id, server_id)
+  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)) DEFAULT 1,
+  created_at TEXT NOT NULL, PRIMARY KEY(agent_id,server_id)
 ) STRICT;
 ```
+
+M6 不提供 Git 安装技能、技能市场、MCP HTTP/SSE、远程 URL 或 MCP 密钥传输。只从 `<AGKER_HOME>/skills` 扫描普通目录下的 UTF-8 `SKILL.md`；路径存规范化绝对路径，扫描仅读描述与指纹，不执行技能脚本。MCP command 固定为当前 Node，脚本为 `<AGKER_HOME>/mcp` 下经 `resolveWithin` 校验的普通文件；受限环境运行、启动先记录 `starting`，仅收到匹配 initialize id 的 JSON-RPC 响应后报 `running`。运行进程状态持久化；启动失败/超时/重启均标 `failed`，重启不自动执行副作用。Agent 绑定只是配置，不会授权工具调用；审批仍由独立审批策略逐次判定。
 
 ## 5. 会话、消息与事件（核心）
 
@@ -514,27 +498,20 @@ CREATE INDEX idx_works_active ON squad_works (state) WHERE state IN ('starting',
    `readOnly` 可并行。实现为服务层调度 + 唯一索引兜底（见 §10 的 `ux_works_one_develop` 方案说明）。
 3. `retry_of` 只能指向 `state IN ('failed','cancelled')` 且未被重试过的工作。
 
-## 8. 工作区与项目
+## 8. 工作区与项目（现状，`011_capabilities_workspace`）
 
 ```sql
-CREATE TABLE projects (                     -- 提案，003_workspace
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  root_path TEXT NOT NULL,                  -- 绝对路径，必须落在允许根内（服务端校验）
-  is_git INTEGER NOT NULL CHECK (is_git IN (0,1)) DEFAULT 0,
-  copy_cmd TEXT, setup_cmd TEXT, check_cmd TEXT,
-  checks_trusted_at TEXT,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT,
-  UNIQUE (root_path)
+CREATE TABLE projects (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
 ) STRICT;
-
-CREATE TABLE workspace_roots (               -- 允许根（默认只有 AGKER_HOME/workspaces）
-  id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
+CREATE TABLE workspace_roots (
+  id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
 ) STRICT;
 ```
 
-`root_path` 与 `workspace_roots.path` 的关系由 `resolveWithin`（`src/shared/paths.ts`，**现状**）在写入前校验；
-数据库不存「相对路径」，避免根变更后语义漂移。
+`root_path` 与 `workspace_roots.path` 的关系由 `resolveWithin` / `assertWithin`（`src/shared/paths.ts`）在写入和读取前校验；数据库存规范化绝对路径，避免根变更后语义漂移。M6 的目录边界限定在 `<AGKER_HOME>/workspaces`。文件树/预览跳过符号链接、隐藏项与 `.git`；预览限 256 KiB UTF-8 普通文件。Git 子进程使用硬编码 `status --short` / `diff`，只读配置、超时与输出上限固定，禁外部 diff/textconv。
 
 ## 9. 审计与运维
 
