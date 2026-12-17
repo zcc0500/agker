@@ -56,7 +56,7 @@ AGKER_HOST=127.0.0.1 AGKER_PORT=4790 \
 | `npm run e2e` | 0 | 0 |
 | `git diff --check` | 0 | 0 |
 
-成功 E2E stdout 日志保存在忽略目录 `test-results/e2e-node22-20261218.log` 与 `test-results/e2e-node26-20261218.log`；通过结果包含 `status: passed`、`secretAbsentFromDOM: true`、`browserErrors: 0`，截图为 `test-results/agker-e2e-desktop.png` 与 `test-results/agker-e2e-mobile.png`。Node 22 运行使用其 npm CLI，并通过 `AGKER_TEST_NPM` 指向隔离的 npm CLI；未改依赖版本。
+成功 E2E stdout 日志保存在忽略目录 `test-results/e2e-node22-20261218-final.log` 与 `test-results/e2e-node26-20261218-final.log`；通过结果包含 `status: passed`、`secretAbsentFromDOM: true`、`browserErrors: 0`，截图为 `test-results/agker-e2e-desktop.png` 与 `test-results/agker-e2e-mobile.png`。Node 22 运行使用其 npm CLI，并通过 `AGKER_TEST_NPM` 指向隔离的 npm CLI；未改依赖版本。
 
 ## 2026-12-16 本机最终结果
 
