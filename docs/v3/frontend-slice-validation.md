@@ -77,4 +77,14 @@ Playwright 1.66.0 默认期望 Chromium 1259，但机器缓存的可执行浏览
 - 草稿取消：E2E 断言草稿选择后 `data-theme` 不变、取消后受控 select 回到服务端已保存值、服务端值不变；覆盖保存 light 后连续两次取消 dark/system，以及刷新后再取消。
 - Windows cmd 边界：单测覆盖 `/d /s /c` 固定形态、路径含空格引号、提示词只走 stdin、`%`/`!`/引号注入被拒绝且不 spawn、非零退出回显、abort 时通过 `taskkill.exe /pid <pid> /t` 杀进程树、非 Windows 保持 shell:false；双版本真实服务端 E2E 在 Windows 上以 `.cmd` 假 CLI 跑通流式文本、工具步骤、stopRequested → stopped 与刷新恢复。
 
-本切片仍只是本机首启/设置/会话切片，使用本地假 Agent 与 loopback 模型目录，不是三 Agent 真实推理认证；任务/团队/技能 MCP/工作区、真实供应商路由、Debian/FPK 全局门禁未在本切片验证。
+本切片仍不代表三 Agent 真实推理认证；模型服务商只测 loopback 模型目录。团队 RPC 要求界面人工输入 plan/works，当前无自动规划 RPC，生产默认 runner 故意失败关闭；前端只展示失败，不伪称成员 Agent 执行。RPC 尚无历史 runs.list，刷新后不能从列表重新打开既有运行。Debian/FPK 全局门禁未在本切片验证。
+
+## M7a 前端接入（2026-12-17）
+
+- 文件范围：`web/src/main.tsx`、`web/src/styles.css`、`tests/frontend-real-server-e2e.mjs`、`web/README.md`、本验证记录。
+- UI：任务列表/详情和真实 tasks 状态机；关联会话入口、提交审批、验收/返工原因、完成；团队预设选择/创建、人工计划派工、运行/工作状态、结果/错误、pause/resume/cancel/retry/close/finish 操作；技能扫描/绑定、MCP 登记/启停/绑定与显式“工具未批准”；工作区根/项目管理、文件树/UTF-8 预览、Git status/diff 只读。工作区只接收服务端允许根范围内的相对目录。
+- 临时 E2E fixtures 全在独立 `AGKER_HOME`：技能文件、MCP stdio fixture、Git 项目与 README；临时 fake Agent 由本地 tarball 安装，假 provider 仅 loopback。测试断言路径穿越拒绝、Git 操作不改 index、MCP bind 不授权、任务完整审批/返工/完成及团队 runner 失败不假成功；DOM/URL/storage/WS/server logs 不含随机凭据。
+- Node 22.24.0：`npm run build`、`npm test`（85/85）、`npm run verify`（8/8）、`node tests/frontend-real-server-e2e.mjs` 均退出 0；E2E 使用本机 Chromium 1255 与隔离 npm CLI。
+- Node 26.15.0：`npm run build`、`npm test`（85/85）、`npm run verify`（8/8）、`npm run test:web`、`git diff --check` 均退出 0；E2E 用相同 Chromium 1255。
+- 截图位于忽略目录 `test-results/agker-e2e-desktop.png` 和 `test-results/agker-e2e-mobile.png`，为最后一次通过的浏览器运行输出；测试结果 JSON 报告 `browserErrors: 0`、`secretAbsentFromDOM: true`。无截图、日志、临时 DB 或凭据文件纳入 Git。
+- 未完成/非验收：M5 端到端 pause→resume、cancel、retry/close/finish 在该 UI 上无法用真实成功执行 runner 验证，因为服务端 HTTP bootstrap 未暴露注入 fake runner 的配置，且生产默认 runner fail-closed；服务端单测覆盖 runner 注入状态机。前端运行历史恢复也因缺少 `runs.list` RPC 无法实现。不得宣称 M5 自动规划/真实多 Agent 执行闭环已完成。
