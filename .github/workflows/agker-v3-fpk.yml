@@ -107,7 +107,7 @@ jobs:
           retention-days: 14
 
   fpk:
-    name: fpk (debian 12: build + 包检查 + 生命周期)
+    name: "fpk (debian 12: build + 包检查 + 生命周期)"
     needs: unit
     runs-on: ubuntu-24.04
     steps:
