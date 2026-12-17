@@ -1,5 +1,5 @@
 name: agker v3
-# 顺序：syntax → unit（Linux，Node 22.24.0）→ fpk（Debian 12，含包检查与生命周期）。
+# 顺序：syntax → unit（Linux，Node 22.24.0）→ browser e2e → fpk（Debian 12，含包检查与生命周期）。
 # fail-closed：前置任何一步失败都不会产出正常包；只读权限，不读 secrets，不发布 Release。
 on:
   push:
@@ -108,7 +108,7 @@ jobs:
 
   fpk:
     name: "fpk (debian 12: build + 包检查 + 生命周期)"
-    needs: unit
+    needs: [unit, e2e]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -152,7 +152,7 @@ jobs:
           retention-days: 7
 
   e2e:
-    name: browser e2e (前端就绪后启用)
+    name: browser e2e
     needs: unit
     runs-on: ubuntu-24.04
     steps:
@@ -161,18 +161,13 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-      - id: suite
-        name: 检查 e2e 套件是否存在
-        run: |
-          if [ -d tests/e2e ] && [ -n "$(ls -A tests/e2e 2>/dev/null)" ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=e2e 未接入::tests/e2e 还不存在（前端工单交付后自动启用）。本 job 不会伪造通过：没有套件就不执行。"
-          fi
-      - if: steps.suite.outputs.present == 'true'
-        run: npm ci --no-audit --no-fund && npm run e2e
-      - if: steps.suite.outputs.present == 'true'
+      - run: npm ci --no-audit --no-fund
+      - name: 安装 Chromium 与系统依赖
+        run: npx playwright install --with-deps chromium
+      - name: 运行真实浏览器 E2E 套件
+        run: npm run e2e
+      - name: 上传 E2E 失败日志与截图
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: agker-v3-e2e-${{ github.run_id }}
