@@ -81,7 +81,7 @@ jobs:
           echo "ok：没有密钥/数据库/签名私钥"
 
   unit:
-    name: unit + build (node ${{ env.NODE_VERSION }})
+    name: unit + build (node 22.24.0)
     needs: syntax
     runs-on: ubuntu-24.04
     steps:
