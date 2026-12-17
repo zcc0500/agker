@@ -37,6 +37,27 @@ AGKER_HOST=127.0.0.1 AGKER_PORT=4790 \
 - revision 保护：服务端 `settings.set` 在 `db.immediate` 事务内按 `expectedRevision` 校验并拒绝过期写入（`AGKER_STATE_CONFLICT`），客户端从 `settings.get` 读取 revision 后提交，未见绕过的路径；仍需真实请求验证。
 - Windows CLI 参数边界：runtime.ts 用 cmd.exe /d /s /c 调用 .cmd/.bat，并拒绝引号、百分号、感叹号、回车；用户提示词只经 stdin 传入，不放入命令行；取消时 taskkill /pid <pid> /t /f 按进程树退出。上述为我读代码的判断，仍需实测与真实 cmd 行为核对；另需核对 Windows 上非 .cmd 可执行文件、以及 taskkill 的退出是否被等待和记录。
 
+## CI 浏览器 E2E 接入（2026-12-18）
+
+- `package.json` 新增 `e2e` 脚本：`npm run build && node tests/frontend-real-server-e2e.mjs`。先在当前 job 构建服务端与前端，再运行现有真实服务端套件，不依赖其他 job 的构建产物。该 npm 入口不依赖 `tests/e2e/` 目录；入口缺失、构建或测试失败均非零退出。但当前 workflow 的目录检查仍会跳过调用，必须另行修复，不代表 CI 已接通。
+- 测试仍使用真实服务端、SQLite/RPC/WS、临时 `AGKER_HOME`、loopback fake provider 与临时 fake Agent 包；浏览器以 Playwright Chromium headless 启动，并阻断所有非 loopback 网络请求。没有真实供应商、真实 Agent 账号或 FPK 数据写入。
+- 启动、页面关键路径、任务轮询与流式状态等待均保持至少 90 秒超时；失败路径保存 `test-results/agker-e2e-failure.png`，写入按版本命名的服务日志，并在 stderr 输出浏览器错误与服务日志尾部，便于 CI 定位。
+- CI job 仍需由 workflow 侧安装 Chromium 及 Linux browser dependencies，并直接调用 `npm run e2e`；本切片不修改 workflow。若 runner 未预装 Chromium/依赖，必须在 workflow 扩展写集中解决，不能以 skip 或伪造通过替代。
+
+本次本机复核（Windows loopback，使用已安装 Chromium 1255；两次均退出码 0）：
+
+| 命令 | Node 22.24.0 | Node 26.15.0 |
+|---|---:|---:|
+| `npm ci --no-audit --no-fund` | 0 | 0 |
+| `npm run build` | 0 | 0 |
+| `npm test` | 0（96/96） | 0（96/96） |
+| `npm run verify` | 0（8/8） | 0（8/8；此前一次 verify 退出 1，现有 squad 单测 `finish never deadlocks after finish-able cleanup` 断言 false !== true，原因未定位；未修改或弱化该测试） |
+| `npm run test:web` | 0 | 0 |
+| `npm run e2e` | 0 | 0 |
+| `git diff --check` | 0 | 0 |
+
+成功 E2E stdout 日志保存在忽略目录 `test-results/e2e-node22-20261218.log` 与 `test-results/e2e-node26-20261218.log`；通过结果包含 `status: passed`、`secretAbsentFromDOM: true`、`browserErrors: 0`，截图为 `test-results/agker-e2e-desktop.png` 与 `test-results/agker-e2e-mobile.png`。Node 22 运行使用其 npm CLI，并通过 `AGKER_TEST_NPM` 指向隔离的 npm CLI；未改依赖版本。
+
 ## 2026-12-16 本机最终结果
 
 | 命令 | Node 22.24.0 | Node 26.15.0 |
