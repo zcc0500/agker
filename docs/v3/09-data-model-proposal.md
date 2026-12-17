@@ -18,6 +18,7 @@
 | `agent_jobs` | `003_models_templates` | 现状 | npm 安装/更新/卸载 job：`state`、`progress_json`、`output_tail`、错误码与起止时间 |
 | `conversations` / `conversation_stages` / `chat_runs` / `chat_items` / `chat_queue` | `007_conversations` | 现状（M3） | 会话元数据、路由 pin、运行状态、消息投影与有界队列 |
 | `outbox` | `008_events_outbox` | 现状（M3） | 事件广播待办；事件本身与幂等回执沿用 `002_settings` 表 |
+| `tasks` / `task_approvals` | `009_tasks` | 现状（M4 后端切片） | 任务状态、会话关联与单一待审批记录；迁移登记版本为 6（版本按当前已发布迁移数组顺序递增） |
 
 迁移接口与事务规则以 `docs/v3/02-data-model.md` 为准（`STRICT` 表、`BEGIN IMMEDIATE`、SAVEPOINT 嵌套、
 checksum 校验、`AGKER_DB_SCHEMA_AHEAD` 拒绝降级）。`migrate()` / `rollback()` / `schemaStatus()`
@@ -384,7 +385,11 @@ function emit(tx, name, aggregate, epoch, payload): number[]
 
 ## 6. 任务与审批
 
-### 6.1 `tasks` / `task_attempts`（提案，`010_tasks`）
+### 6.1 当前已实现：`tasks` / `task_approvals`（`009_tasks`）
+
+M4 最小后端切片新增 `tasks` 与 `task_approvals`。当前任务状态为 `draft`、`in_progress`、`pending_review`、`accepted`、`needs_rework`、`completed`；`conversation_id` 外键保留会话引用，服务层校验新关联的会话未软删，并阻止删除进行中任务的关联会话。审批记录保留每次决定历史，部分唯一索引确保每个任务至多一条 `pending` 审批，`run_id` 全局唯一。任务状态、审批记录、事件/outbox、审计与 mutation receipt 在同一写事务内提交。`tasks.start` 不调用 Agent，只记录开始时间与该会话当时最大 `chat_items.seq`；提交时仅接纳此序号之后发起的已完成且未被用作审批凭据的回合。同一毫秒的旧回合和历次返工回合不会被误用。
+
+本切片尚未实现 `task_attempts`、检查命令门禁、计划审批与 redo/cancel/reopen；下方 `tasks` / `task_attempts` 结构是后续方案，不是当前 schema。
 
 ```sql
 CREATE TABLE tasks (
@@ -582,9 +587,9 @@ CREATE TABLE server_runs (                  -- 用于重启恢复与诚实标记
 | 5 | `006_skills_mcp` | `005` | 删 `agent_mcp`、`mcp_secrets`、`mcp_servers`、`agent_skills`、`skills` |
 | 6 | `007_conversations` | `005`、`003` | 删 `chat_queue`、`chat_items`、`chat_runs`、`conversation_stages`、`conversations` |
 | 7 | `008_events_outbox` | 无 | 删 `mutation_receipts`、`outbox`、`events` |
-| 8 | `009_approvals` | 无 | 删 `approval_grants`、`approvals` |
-| 9 | `010_tasks` | `003` | 删 `task_attempts`、`tasks` |
-| 10 | `011_squads` | `005`、`010` | 删 `squad_works`、`squad_runs`、`squad_members`、`squads` |
+| 实际版本 6 | `009_tasks` | `007` | 删 `ux_task_approval_run`、`idx_task_approvals_task`、`ux_task_approval_pending`、`task_approvals`、`idx_tasks_conversation`、`idx_tasks_board`、`tasks` |
+| 后续 | 计划审批与 attempts（编号待定） | 任务切片后续扩展 | 落地时追加新迁移，不复用已发布编号 |
+| 后续 | `011_squads` | `005`、任务表 | 删 `squad_works`、`squad_runs`、`squad_members`、`squads` |
 | 11 | `012_audit` | 无 | 删 `server_runs`、`audit_log` |
 
 规则：
@@ -623,15 +628,12 @@ CREATE TABLE server_runs (                  -- 用于重启恢复与诚实标记
 ### 13.2 任务 `tasks.status`
 
 ```
-draft ──start(planFirst)──> running
-draft ──start(execute)────> running
-running ──submit(checks ok)──> review
-review ──accept──> accepted
-review ──sendBack──> rework ──start──> running
-running/review ──cancel──> cancelled ──reopen──> review|draft
+draft ──start──> in_progress ──submit(关联 chat run 成功)──> pending_review
+pending_review ──accept──> accepted ──complete──> completed
+pending_review ──needs_rework(reason)──> needs_rework ──start──> in_progress
 ```
 
-非法迁移一律 `AGKER_STATE_CONFLICT`，并在 `details.allowed` 里列出当前允许的目标状态（前端据此渲染按钮）。
+以上为 `009_tasks` 当前已实现的迁移；`planFirst`、check 命令、cancel/reopen 与 redo 尚未实现。非法迁移返回 `AGKER_STATE_CONFLICT`，`details` 含当前状态与当前阶段可选目标状态（UI 暂未接入）。
 
 ### 13.3 团队运行 `squad_runs.state` / 工作 `squad_works.state`
 

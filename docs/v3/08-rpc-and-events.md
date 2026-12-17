@@ -1,6 +1,6 @@
 # 08 RPC 与事件契约
 
-> 当前实现位于 `src/server/rpc.ts`，agent CLI 生命周期位于 `src/server/agents/manager.ts`。M1 安全/设置、M2 providers/routes/agents/templates 均有服务端实现与契约测试；尚未实现的方法仍为提案，不能据方法表推断产品 UI 已接入。
+> 当前实现位于 `src/server/rpc.ts`，agent CLI 生命周期位于 `src/server/agents/manager.ts`。M1 安全/设置、M2 providers/routes/agents/templates、M3 chat 与 M4 任务后端均有服务端实现与契约测试；尚未实现的方法仍为提案，不能据方法表推断产品 UI 已接入。任务切片使用 `draft→in_progress→pending_review→accepted/needs_rework→completed`，`tasks.start` 不启动 Agent，实际执行必须经现有 chat RPC。
 > Agents 安装/更新/卸载调用配置注入的 `AGKER_NODE` + `AGKER_NPM`（未设置 npm 时仅按 Node 安装布局查找 npm-cli.js），每 Agent 使用 `<AGKER_HOME>/agents/<id>` 私有 npm prefix；job 持久在 `agent_jobs`，由 `agents.job` 读取。只验证 CLI shim 可执行与 `--version` 成功，登录态固定报 `unauthenticated`，不冒充可对话。
 > `providers.test` 当前只请求 loopback `/models`，返回 `probe: "models-catalog"`、`inferenceVerified: false`；这是模型目录/连接探测，不是推理验证。外部地址在本阶段失败关闭。
 
@@ -219,12 +219,15 @@ POST /api/rpc                    WS /ws
 
 | 方法 | 用途 | 幂等 | 事件 |
 |---|---|---|---|
-| `tasks.list` | 看板（按状态分组 + 失败/取消计数） | 读 | — |
-| `tasks.create` / `tasks.update` | 创建/改要求（改要求使计划失效） | 键 | `task.state` |
-| `tasks.start` | 开始（`planFirst` 默认 true） | 键 | `task.state` |
-| `tasks.submit` | 提交审批（走 check 门禁） | 键 | `task.state` |
-| `tasks.decide` | 验收通过 / 打回（`decision=accept|sendBack`，打回必填理由） | 键 | `task.state` |
-| `tasks.redo` / `tasks.cancel` / `tasks.reopen` | 重做/取消/重开 | 键 | `task.state` |
+| `tasks.list` / `tasks.get` | 列表支持 `status`、`limit`（1–200）、`cursor`；详情按 `id` 读取审批历史及对应 `runId` | 读 | — |
+| `tasks.create` / `tasks.update` | 创建草稿；仅草稿或返工态可编辑并绑定/解绑会话；更新支持 `expectedRevision` | 键 | `task.state` |
+| `tasks.start` | 草稿或返工态 → `in_progress`；关联现存会话，返回 `{task, conversationId, execution: 'not_started', hint}`，不启动 Agent | 键 | `task.state` |
+| `tasks.submit` | 必须有本次开始后在关联会话中新发起且成功完成的未使用回合；返回 `{task, approval}` | 键 | `approval.requested`、`task.state` |
+| `tasks.decide` | 提供 `id` 与当前 `approvalId`，`decision` 为 `accept` 或 `needs_rework`；返工必须提供 `reason` | 键 | `approval.resolved`、`task.state` |
+| `tasks.complete` | `accepted → completed` | 键 | `task.state` |
+| `tasks.delete` | 仅草稿或已完成任务可软删除，审批历史保留 | 键 | `task.state` |
+
+任务 RPC 仅限 owner，写入另需同源、CSRF 与幂等键。任务及审批、事件/outbox、带设备会话 ID 的审计和幂等回执在一个事务提交；广播在提交后，事件使用 `task:<id>` 主题，不包含标题、要求或返工理由。`in_progress` 表示任务等待执行或提交，不代表 Agent 正在运行；失败回合可经 `chat.send` 重试，进行中的任务会阻止删除其关联会话。当前不实现计划/check_cmd 审批、redo/cancel/reopen。
 
 ### 3.12 `workspace` / `audit`
 
@@ -378,6 +381,7 @@ workspace.changed
 | `AGKER_AGENT_NOT_READY` | 409 | Agent 未安装/未登录 | 安装或登录 |
 | `AGKER_RESOURCE_REQUIRED` | 404 | 对象不存在（含被删除的会话/任务） | 刷新列表 |
 | `AGKER_STATE_CONFLICT` | 409 | 非法状态迁移（如对已验收任务再批准） | 刷新后按当前状态操作 |
+| `AGKER_TASK_EXECUTION_REQUIRED` | 409 | 当前任务执行尚无可用于提交的成功回合 | 通过关联会话执行并等待成功，再提交 |
 | `AGKER_SQUAD_FINISH_BLOCKED` | 409 | 有开放/失败工作，或 worktree 未提交 | 按 `details.blockers` 处理 |
 | `AGKER_APPROVAL_EXPIRED` | 410 | 审批请求已过期/已决 | 等 Agent 重新请求 |
 | `AGKER_NPM_INSTALL_FAILED` | 502 | 内置 npm 安装失败 | 看 `details.tail`，检查网络/registry |
@@ -414,4 +418,5 @@ workspace.changed
 | `reconcile()` 重启恢复 | **现状（M3）**：运行中会话回合标 failed、streaming 消息标 failed、排队消息 held；不重放 CLI；Agent npm 遗留 job 标失败 |
 | `settings.secret.*` / `settings.export` | 未实现 |
 | `chat.list/get/create/rename/delete/send/queue/stop/subscribe/queue.*` | **现状（M3 服务端）**：RPC+真实 HTTP/WS 假 adapter 契约测试；CLI JSONL 流解析已提供。会话模型/模板切换及 UI 尚未实现 |
-| `skills.*` / `mcp.*` / `tasks.*` / `squads.*` / `workspace.*` / `audit.list` | 未实现 |
+| `tasks.*`（见 §3.11） | **现状（M4 后端切片）**，未接任务 UI |
+| `skills.*` / `mcp.*` / `squads.*` / `workspace.*` / `audit.list` | 未实现 |

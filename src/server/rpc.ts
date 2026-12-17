@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { loadProviderKey, encryptProviderSecret, decryptProviderSecret } from './secrets/provider-key.js';
 import { createAgentManager } from './agents/manager.js';
 import { ChatRuntime, type ChatAdapter } from './chat/runtime.js';
+import { TaskService } from './tasks/service.js';
 import { TLSSocket } from 'node:tls';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { AgkerError, isAgkerError } from '../shared/errors.js';
@@ -25,9 +26,9 @@ const DEFAULT_SETTINGS: Record<string, { value: unknown; effect: 'immediate' | '
   'appearance.language': { value: 'zh-CN', effect: 'immediate' },
   'security.approval.default': { value: 'ask', effect: 'immediate' },
 };
-const READ_METHODS = new Set(['system.hello', 'auth.status', 'settings.get', 'providers.list', 'providers.job', 'routes.get', 'agents.list', 'agents.job', 'templates.list', 'chat.list', 'chat.get', 'chat.subscribe']);
+const READ_METHODS = new Set(['system.hello', 'auth.status', 'settings.get', 'providers.list', 'providers.job', 'routes.get', 'agents.list', 'agents.job', 'templates.list', 'chat.list', 'chat.get', 'chat.subscribe', 'tasks.list', 'tasks.get']);
 const PUBLIC_METHODS = new Set(['system.hello', 'auth.status']);
-const MUTATING_METHODS = new Set(['auth.password.set', 'auth.login', 'auth.logout', 'auth.sessions.revoke', 'settings.set', 'settings.reset', 'providers.create', 'providers.update', 'providers.delete', 'providers.setSecret', 'providers.clearSecret', 'providers.test', 'providers.fetchModels', 'routes.set', 'templates.create', 'templates.update', 'templates.duplicate', 'templates.delete', 'templates.bind', 'templates.unbind', 'agents.detect', 'agents.install', 'agents.update', 'agents.uninstall', 'agents.setDefaultTemplate', 'chat.create', 'chat.rename', 'chat.delete', 'chat.send', 'chat.queue', 'chat.stop', 'chat.queue.release', 'chat.queue.cancel', 'chat.queue.move']);
+const MUTATING_METHODS = new Set(['auth.password.set', 'auth.login', 'auth.logout', 'auth.sessions.revoke', 'settings.set', 'settings.reset', 'providers.create', 'providers.update', 'providers.delete', 'providers.setSecret', 'providers.clearSecret', 'providers.test', 'providers.fetchModels', 'routes.set', 'templates.create', 'templates.update', 'templates.duplicate', 'templates.delete', 'templates.bind', 'templates.unbind', 'agents.detect', 'agents.install', 'agents.update', 'agents.uninstall', 'agents.setDefaultTemplate', 'chat.create', 'chat.rename', 'chat.delete', 'chat.send', 'chat.queue', 'chat.stop', 'chat.queue.release', 'chat.queue.cancel', 'chat.queue.move', 'tasks.create', 'tasks.update', 'tasks.start', 'tasks.submit', 'tasks.decide', 'tasks.complete', 'tasks.delete']);
 const SETTINGS_KEY = /^[a-z][a-zA-Z0-9]*(?:\.[a-zA-Z][a-zA-Z0-9]*)+$/;
 
 export interface RpcServiceOptions { db: AgkerDatabase; host: string; dataDir?: string; home?: string; nodePath?: string; npmPath?: string; npmRegistry?: string; npmTimeoutMs?: number; startedAt: string; version: string; now?: () => Date; chatAdapter?: ChatAdapter; onEvents?: (events: EventRecord[]) => void }
@@ -46,6 +47,7 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
   if (agents !== null) agents.reconcile();
   const chat = new ChatRuntime({ db, ...(options.now ? { now: options.now } : {}), ...(options.chatAdapter ? { adapter: options.chatAdapter } : {}), emit: (name, id, epoch, payload) => { if (commandActive) insertEvent(name, 'conversation', id, payload, epoch); else emitAsyncEvent(name, 'conversation', id, payload, epoch); } });
   chat.reconcile();
+  const tasks = new TaskService({ db, ...(options.now ? { now: options.now } : {}), emit: (name, id, payload) => insertEvent(name, 'task', id, payload) });
   const strandedEvents=db.prepare("SELECT id,payload_json FROM outbox WHERE kind='event.broadcast' AND state IN ('pending','running') ORDER BY created_at,id").all() as Array<{id:string;payload_json:string}>;
   for(const row of strandedEvents){try{const event=JSON.parse(row.payload_json) as EventRecord;options.onEvents?.([event]);db.prepare("UPDATE outbox SET state='done',updated_at=? WHERE id=?").run(now().toISOString(),row.id);}catch{db.prepare("UPDATE outbox SET state='failed',attempts=attempts+1,last_error='事件格式不可恢复',updated_at=? WHERE id=?").run(now().toISOString(),row.id);}}
   function requireAgents(): ReturnType<typeof createAgentManager> { if (agents === null) throw new AgkerError('AGKER_CONFIG_INVALID', 'Agent 管理不可用：未配置 AGKER_HOME', { hint: '启动时设置 AGKER_HOME 为绝对路径后重试。' }); return agents; }
@@ -97,6 +99,15 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
     'chat.queue.release': (params) => chatQueueRelease(params),
     'chat.queue.cancel': (params) => chatQueueCancel(params),
     'chat.queue.move': (params) => chatQueueMove(params),
+    'tasks.list': (params) => tasks.list(params),
+    'tasks.get': (params) => tasks.get(params),
+    'tasks.create': (params) => tasks.create(params),
+    'tasks.update': (params) => tasks.update(params),
+    'tasks.start': (params) => tasks.start(params),
+    'tasks.submit': (params) => tasks.submit(params),
+    'tasks.decide': (params) => tasks.decide(params),
+    'tasks.complete': (params) => tasks.complete(params),
+    'tasks.delete': (params) => tasks.delete(params),
   };
 
   function hasPassword(): boolean { return db.prepare("SELECT 1 FROM auth_secrets WHERE id='password'").get() !== undefined; }
@@ -280,7 +291,7 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
   function chatList(params:Record<string,unknown>):unknown { const limit=boundedLimit(params.limit),cursor=typeof params.cursor==='string'?decodeCursor(params.cursor):null;const rows=db.prepare(`SELECT id,agent_id AS agent,template_id AS templateId,title,epoch,revision,created_at AS createdAt,last_activity_at AS lastActivityAt FROM conversations WHERE deleted_at IS NULL AND (? IS NULL OR last_activity_at<? OR (last_activity_at=? AND id<?)) ORDER BY last_activity_at DESC,id DESC LIMIT ?`).all(cursor?.at??null,cursor?.at??null,cursor?.at??null,cursor?.id??null,limit+1) as Array<Record<string,unknown>>;const hasMore=rows.length>limit,items=rows.slice(0,limit);return {items,nextCursor:hasMore&&items.length?encodeCursor(String(items[items.length-1]!.lastActivityAt),String(items[items.length-1]!.id)):null};}
   function chatGet(params:Record<string,unknown>):unknown { const id=stringParam(params,'id');const row=db.prepare('SELECT id,agent_id AS agent,template_id AS templateId,project_id AS projectId,title,epoch,revision,created_at AS createdAt,last_activity_at AS lastActivityAt,archived_at AS archivedAt FROM conversations WHERE id=? AND deleted_at IS NULL').get(id) as Record<string,unknown>|undefined;if(!row)throw chatMissing();const limit=boundedLimit(params.limit,100);const items=db.prepare('SELECT id,stage_id AS stageId,run_id AS runId,seq,epoch,kind,state,body_json AS bodyJson,created_at AS createdAt,updated_at AS updatedAt FROM chat_items WHERE conversation_id=? ORDER BY seq DESC LIMIT ?').all(id,limit).reverse().map((item)=>{const value=item as Record<string,unknown>;return {...value,body:JSON.parse(String(value.bodyJson)),bodyJson:undefined};});const runs=db.prepare('SELECT id,state,route_revision AS routeRevision,error_code AS errorCode,error_message AS errorMessage,started_at AS startedAt,ended_at AS endedAt FROM chat_runs WHERE conversation_id=? ORDER BY started_at DESC LIMIT 10').all(id);const queue=db.prepare("SELECT id,text,mode,state,position,delivery_attempt AS deliveryAttempt,error,created_at AS createdAt FROM chat_queue WHERE conversation_id=? AND state IN ('queued','held','sending') ORDER BY position").all(id);return {...row,items,runs,queue};}
   function chatRename(params:Record<string,unknown>):unknown {const id=stringParam(params,'id'),title=stringParam(params,'title').trim();if(title.length>200)throw badParams('会话标题不能超过 200 字符');chatRow(id);db.immediate(()=>{db.prepare('UPDATE conversations SET title=?,revision=revision+1,last_activity_at=? WHERE id=?').run(title,now().toISOString(),id);insertEvent('chat.changed','conversation',id,{id,action:'renamed',title});});audit('chat.rename',id);return chatGet({id});}
-  function chatDelete(params:Record<string,unknown>):unknown {const id=stringParam(params,'id');const row=chatRow(id);if(db.prepare("SELECT 1 FROM chat_runs WHERE conversation_id=? AND state IN ('queued','running','stopRequested') LIMIT 1").get(id))throw stateConflict('会话仍有运行中的回合，请先停止并确认状态后再删除');const ts=now().toISOString();db.immediate(()=>{db.prepare('UPDATE conversations SET deleted_at=?,revision=revision+1 WHERE id=?').run(ts,id);insertEvent('chat.changed','conversation',id,{id,action:'deleted'});});audit('chat.delete',id,{activeRun:db.prepare("SELECT 1 FROM chat_runs WHERE conversation_id=? AND state IN ('queued','running','stopRequested') LIMIT 1").get(id)!==undefined});return {deleted:true,id,agent:row.agent};}
+  function chatDelete(params:Record<string,unknown>):unknown {const id=stringParam(params,'id');const row=chatRow(id);if(db.prepare("SELECT 1 FROM tasks WHERE conversation_id=? AND deleted_at IS NULL AND status='in_progress' LIMIT 1").get(id))throw new AgkerError('AGKER_STATE_CONFLICT','会话仍关联进行中的任务',{hint:'先提交关联任务的执行结果，再删除会话。'});if(db.prepare("SELECT 1 FROM chat_runs WHERE conversation_id=? AND state IN ('queued','running','stopRequested') LIMIT 1").get(id))throw stateConflict('会话仍有运行中的回合，请先停止并确认状态后再删除');const ts=now().toISOString();db.immediate(()=>{db.prepare('UPDATE conversations SET deleted_at=?,revision=revision+1 WHERE id=?').run(ts,id);insertEvent('chat.changed','conversation',id,{id,action:'deleted'});});audit('chat.delete',id,{activeRun:db.prepare("SELECT 1 FROM chat_runs WHERE conversation_id=? AND state IN ('queued','running','stopRequested') LIMIT 1").get(id)!==undefined});return {deleted:true,id,agent:row.agent};}
   function chatSend(params:Record<string,unknown>):unknown {const id=stringParam(params,'id'),text=stringParam(params,'text');if(text.length>32_768)throw badParams('单条消息不能超过 32 KiB');chatRow(id);if(params.mode==='queue'||params.mode==='steer')return chatQueue({...params,id});const result=chat.start(id,text);audit('chat.send',id,{runId:result.runId});return result;}
   function chatQueue(params:Record<string,unknown>):unknown {const id=stringParam(params,'id'),text=stringParam(params,'text'),mode=params.mode==='steer'?'steer':'queue';chatRow(id);if(text.length>32_768)throw badParams('单条消息不能超过 32 KiB');const count=Number((db.prepare("SELECT COUNT(*) AS n FROM chat_queue WHERE conversation_id=? AND state IN ('queued','held','sending')").get(id) as {n:number}).n);if(count>=50)throw new AgkerError('AGKER_STATE_CONFLICT','会话排队消息已达到 50 条上限',{hint:'取消或释放部分排队消息后重试。'});const queueId=randomUUID(),ts=now().toISOString(),position=Number((db.prepare('SELECT COALESCE(MAX(position),0)+1 AS n FROM chat_queue WHERE conversation_id=?').get(id) as {n:number}).n),active=db.prepare("SELECT 1 FROM chat_runs WHERE conversation_id=? AND state IN ('queued','running','stopRequested') LIMIT 1").get(id)!==undefined;db.immediate(()=>{db.prepare('INSERT INTO chat_queue(id,conversation_id,text,mode,state,position,created_at,updated_at) VALUES(?,?,?, ?,?,?,?,?)').run(queueId,id,text,mode,active?'queued':'held',position,ts,ts);insertEvent('chat.queue.changed','conversation',id,{queueId,state:active?'queued':'held',position,mode});});return {queueId,state:active?'queued':'held',position};}
   function chatStop(params:Record<string,unknown>):unknown {const id=stringParam(params,'id'),result=chat.stop(id);audit('chat.stop',id,{runId:result.runId});return result;}
@@ -333,15 +344,16 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
     options.onEvents?.([event]);
     db.prepare("UPDATE outbox SET state='done',updated_at=? WHERE kind='event.broadcast' AND json_extract(payload_json,'$.seq')=?").run(now().toISOString(),event.seq);
   }
-  function audit(action: string, subject: string, details: Record<string, unknown> = {}): void {
+  function audit(action: string, subject: string, details: Record<string, unknown> = {}, sessionId: string | null = null, subjectKind = 'resource'): void {
     db.prepare('INSERT INTO audit_log(id,at,actor,action,subject_kind,subject_id,detail_json,session_id) VALUES(?,?,?,?,?,?,?,?)')
-      .run(randomUUID(), now().toISOString(), 'owner', action, 'resource', subject, JSON.stringify(details), null);
+      .run(randomUUID(), now().toISOString(), 'owner', action, subjectKind, subject, JSON.stringify(details), sessionId);
   }
   function activeSessions(): unknown[] { return db.prepare('SELECT id,device_label AS deviceLabel,role,created_at AS createdAt,last_seen_at AS lastSeenAt FROM sessions WHERE revoked_at IS NULL ORDER BY created_at DESC').all(); }
   function revoke(id: string): void { db.prepare('UPDATE sessions SET revoked_at=? WHERE id=? AND revoked_at IS NULL').run(now().toISOString(),id); }
 
   async function handle(req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> {
     const envelope = isRecord(body) ? body : {};
+    let ownsCommand = false;
     const suppliedSecret = isRecord(envelope.params) ? envelope.params.apiKey : undefined;
     const id = typeof envelope.id === 'string' && !(typeof suppliedSecret === 'string' && suppliedSecret && envelope.id.includes(suppliedSecret)) ? envelope.id : '';
     try {
@@ -356,10 +368,9 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
       if (MUTATING_METHODS.has(method)) checkCsrf({req,res,session,db,now});
       const params = (envelope.params ?? {}) as Record<string,unknown>;
       const write = !READ_METHODS.has(method);
-      if ((method.startsWith('chat.') || method.startsWith('providers.') || method.startsWith('routes.') || method.startsWith('agents.') || method.startsWith('templates.')) && session?.role !== 'owner') throw new AgkerError('AGKER_AUTH_FORBIDDEN', '此操作仅限所有者', { hint: '使用所有者会话重试。' });
+      if ((method.startsWith('chat.') || method.startsWith('tasks.') || method.startsWith('providers.') || method.startsWith('routes.') || method.startsWith('agents.') || method.startsWith('templates.')) && session?.role !== 'owner') throw new AgkerError('AGKER_AUTH_FORBIDDEN', '此操作仅限所有者', { hint: '使用所有者会话重试。' });
       const key = envelope.idempotencyKey;
       if (write && (typeof key !== 'string' || key.length < 8 || key.length > 200)) throw badParams('写入方法需要 idempotencyKey（8–200 字符）');
-      if (/^(providers|routes|agents|templates)\./.test(method) && session?.role !== 'owner') throw new AgkerError('AGKER_AUTH_FORBIDDEN','此操作仅限所有者',{hint:'使用所有者会话重试。'});
       if (typeof params.apiKey === 'string' && params.apiKey && method.startsWith('providers.') && [key, params.name, params.baseUrl, params.id].some(value => typeof value === 'string' && value.includes(params.apiKey as string))) throw badParams('请只在密钥字段填写密钥。');
       const serialized = JSON.stringify({method,params});
       const payloadHash = method.startsWith('providers.') && params.apiKey !== undefined
@@ -375,13 +386,18 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
       const ctx={req,res,session,db,now};
       if (commandActive) throw new AgkerError('AGKER_STATE_CONFLICT','服务端正在处理另一条命令，请重试',{hint:'稍后重试；事件与写入由单写者串行处理。'});
       commandActive=true;
+      ownsCommand = true;
       pendingEvents = [];
       let result: unknown;
       let receiptWritten=false;
-      if (write && method.startsWith('chat.')) {
+      if (write && (method.startsWith('chat.') || method.startsWith('tasks.'))) {
         result=db.immediate(()=>{
           const value=handler(params,ctx);
-          if (value instanceof Promise) throw new AgkerError('AGKER_INTERNAL','会话命令不得在写事务中等待异步操作',{hint:'这是服务端实现错误，请更新后重试。'});
+          if (value instanceof Promise) throw new AgkerError('AGKER_INTERNAL','会话与任务命令不得在写事务中等待异步操作',{hint:'这是服务端实现错误，请更新后重试。'});
+          if (method.startsWith('tasks.')) {
+            const subject = typeof params.id === 'string' ? params.id : (isRecord(value) && typeof value.id === 'string' ? value.id : '');
+            audit(method, subject, { taskId: subject }, ctx.session?.id ?? null, 'task');
+          }
           db.prepare('INSERT INTO mutation_receipts(idempotency_key,method,payload_hash,state,result_json,created_at) VALUES(?,?,?,\'done\',?,?)').run(String(key),method,payloadHash,JSON.stringify(value),now().toISOString());
           receiptWritten=true;
           return value;
@@ -397,8 +413,10 @@ export function createRpcService(options: RpcServiceOptions): RpcService {
       pendingEvents = [];
       send(res,200,{id,ok:true,result,emitted});
     } catch(error) {
-      commandActive=false;
-      pendingEvents=[];
+      if (ownsCommand) {
+        commandActive=false;
+        pendingEvents=[];
+      }
       const normalized=isAgkerError(error)?error:new AgkerError('AGKER_INTERNAL','服务端未能处理请求',{hint:'稍后重试；若问题持续，请查看服务端日志。'});
       send(res,normalized.status,{id,ok:false,error:normalized.toJSON()});
     }

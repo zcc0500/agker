@@ -2,6 +2,9 @@
 
 export const PROTOCOL_VERSION = 2;
 
+export type TaskStatus = 'draft' | 'in_progress' | 'pending_review' | 'accepted' | 'needs_rework' | 'completed';
+export interface TaskStateEventPayload { taskId: string; status: TaskStatus; revision: number; action: string }
+
 export interface ServerReadyFrame {
   type: 'server.ready';
   payload: {

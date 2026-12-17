@@ -9,7 +9,7 @@ import { WebSocket } from 'ws';
 import { AGKER_VERSION } from '../../shared/version.js';
 import type { ServerConfig } from '../config.js';
 import { openDatabase } from '../db/database.js';
-import { migrate } from '../db/migrations.js';
+import { MIGRATIONS, migrate } from '../db/migrations.js';
 import { createLogger } from '../log.js';
 import { startServer, type AgkerServer } from './server.js';
 import type { ChatAdapter } from '../chat/runtime.js';
@@ -94,7 +94,7 @@ test('GET /health：开放、真实反映数据库与迁移状态', async () => 
     assert.equal(body['protocol'], 2);
     assert.equal(body['db'].journalMode, 'wal');
     assert.equal(body['db'].foreignKeys, true);
-    assert.equal(body['db'].schema.current, 5, '启动时应已完成迁移');
+    assert.equal(body['db'].schema.current, MIGRATIONS.length, '启动时应已完成迁移');
     assert.equal(body['db'].schema.pending, 0);
     assert.equal(body['staticAssets'], 'builtin-placeholder');
     assert.ok(typeof body['uptimeMs'] === 'number');

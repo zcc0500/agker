@@ -30,7 +30,9 @@ test('migrate：全新库从 0 到当前版本，建表并写入迁移记录', (
     const report = migrate(db);
     assert.equal(report.from, 0);
     assert.equal(report.to, MIGRATIONS.length);
-    assert.deepEqual(report.applied, ['001_init', '002_settings', '003_models_templates', '007_conversations', '008_events_outbox']);
+    assert.equal(MIGRATIONS.at(-1)?.id, '009_tasks', '任务迁移追加到既有迁移末尾');
+    assert.equal(db.pragmas().userVersion, 6, '当前 M4 schema 版本');
+    assert.deepEqual(report.applied, MIGRATIONS.map((migration) => migration.id));
     assert.ok(hasTable(db, 'app_meta'));
     assert.equal(db.pragmas().userVersion, MIGRATIONS.length, 'PRAGMA user_version 与迁移版本同步');
 
@@ -42,7 +44,7 @@ test('migrate：全新库从 0 到当前版本，建表并写入迁移记录', (
       id: string;
       checksum: string;
     }>;
-    assert.equal(rows.length, 5);
+    assert.equal(rows.length, MIGRATIONS.length);
     assert.equal(rows[0]?.id, '001_init');
     assert.equal(rows[0]?.checksum, migrationChecksum(MIGRATIONS[0] as Migration));
   });
@@ -54,22 +56,26 @@ test('migrate：重复执行是幂等的（不重复应用、不报错）', () =
     const second = migrate(db);
     assert.deepEqual(second.applied, []);
     assert.equal(second.from, second.to);
-    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, 5);
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, MIGRATIONS.length);
   });
 });
 
 test('rollback：回滚后表被删除，可再次前进（迁移真实可回滚）', () => {
   withDb((db) => {
-    migrate(db);
-    const result = rollback(db);
+    // 固定测试 outbox 的 down/up，后续新增迁移不会改变本用例的目标。
+    const outboxIndex = MIGRATIONS.findIndex((migration) => migration.id === '008_events_outbox');
+    assert.ok(outboxIndex >= 0, 'outbox 迁移必须已登记');
+    const migrationsThroughOutbox = MIGRATIONS.slice(0, outboxIndex + 1);
+    migrate(db, migrationsThroughOutbox);
+    const result = rollback(db, 1, migrationsThroughOutbox);
     assert.deepEqual(result.rolledBack, ['008_events_outbox']);
-    assert.equal(result.to, 4);
+    assert.equal(result.to, outboxIndex);
     assert.equal(hasTable(db, 'outbox'), false, 'down 必须真正删除本迁移引入的 outbox 表');
     assert.equal(hasTable(db, 'app_meta'), true, '回滚新迁移不能碰历史迁移');
-    assert.equal(db.pragmas().userVersion, 4);
-    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, 4);
+    assert.equal(db.pragmas().userVersion, outboxIndex);
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get() as { n: number }).n, outboxIndex);
 
-    const again = migrate(db);
+    const again = migrate(db, migrationsThroughOutbox);
     assert.deepEqual(again.applied, ['008_events_outbox'], '回滚后可以重新前进');
     assert.ok(hasTable(db, 'model_providers'));
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM agents').get()?.n, 3, '支持的 Agent 种子跨重启持久');
