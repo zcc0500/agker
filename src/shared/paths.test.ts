@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import test from 'node:test';
 
 import { AgkerError } from './errors.js';
@@ -27,7 +27,7 @@ test('AGKER_HOME：未设置时使用平台默认目录', () => {
   assert.equal(FNOS_DEFAULT_HOME, '/vol1/@appdata/agker');
 
   const windows = resolveAgkerHome({ LOCALAPPDATA: 'C:\\Users\\zcc0500\\AppData\\Local' }, 'win32');
-  assert.equal(windows.home, join('C:\\Users\\zcc0500\\AppData\\Local', 'agker'));
+  assert.equal(windows.home, win32.join('C:\\Users\\zcc0500\\AppData\\Local', 'agker'));
   assert.equal(windows.source, 'default');
 });
 
@@ -142,5 +142,5 @@ test('isWithin：前缀比较不会把 /data2 误判为 /data 的子目录', () 
 test('defaultHome 不依赖工作目录', () => {
   assert.equal(defaultHome('linux'), FNOS_DEFAULT_HOME);
   assert.ok(defaultHome('darwin').endsWith('Library/Application Support/agker'));
-  assert.equal(defaultHome('win32', { LOCALAPPDATA: 'D:\\data' }), join('D:\\data', 'agker'));
+  assert.equal(defaultHome('win32', { LOCALAPPDATA: 'D:\\data' }), win32.join('D:\\data', 'agker'));
 });
