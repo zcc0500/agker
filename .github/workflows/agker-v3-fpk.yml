@@ -165,7 +165,58 @@ jobs:
       - name: 安装 Chromium 与系统依赖
         run: npx playwright install --with-deps chromium
       - name: 运行真实浏览器 E2E 套件
-        run: npm run e2e
+        id: e2e_run
+        shell: bash
+        run: |
+          set +e
+          mkdir -p test-results
+          npm run e2e > test-results/e2e-ci.stdout.log 2> test-results/e2e-ci.stderr.log
+          status=$?
+          printf '%s\n' "$status" > test-results/e2e-ci.exit-code
+          exit "$status"
+      - name: 发布脱敏 E2E 摘要
+        if: always()
+        env:
+          E2E_EXIT_CODE: ${{ steps.e2e_run.outcome == 'success' && '0' || '1' }}
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+          const read = (path) => { try { return fs.readFileSync(path, 'utf8'); } catch { return ''; } };
+          const clean = (value) => String(value || '')
+            .replace(/(?:AGKER_HOME|AGKER_[A-Z0-9_]*HOME)\s*[:=]\s*[^\s,;]+/gi, '[redacted home]')
+            .replace(/Bearer\s+[^\s,;]+/gi, '[redacted credential]')
+            .replace(/Cookie:\s*[^\r\n]*/gi, 'Cookie: [redacted]')
+            .replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;"']+/gi, '$1=[redacted]')
+            .replace(/(?:[A-Za-z]:\\|\/)(?:[^\s"'<>|]+[\\/])*[^\s"'<>|]*/g, '[redacted path]')
+            .replace(/[\r\n]+/g, ' ')
+            .slice(0, 4000);
+          const stdout = read('test-results/e2e-ci.stdout.log');
+          const stderr = read('test-results/e2e-ci.stderr.log');
+          const combined = `${stdout}\n${stderr}`;
+          let diagnostic = null;
+          for (const line of combined.split(/\r?\n/)) {
+            try { const item = JSON.parse(line); if (item && item.status === 'failed') diagnostic = item; } catch {}
+          }
+          const statusText = read('test-results/e2e-ci.exit-code').trim();
+          const statusFile = Number(statusText);
+          const failed = statusText !== '' && Number.isFinite(statusFile)
+            ? statusFile !== 0
+            : process.env.E2E_EXIT_CODE !== '0';
+          const stage = clean(diagnostic?.stage || (failed ? '未能读取结构化阶段信息' : 'complete'));
+          const browserErrors = clean(diagnostic?.browserErrors || '无可用浏览器错误摘要');
+          const serverTail = clean(diagnostic?.serverLogTail || '无可用服务日志（可能尚未启动或文件缺失）');
+          const lines = [
+            '## Browser E2E 诊断', '',
+            `- 结果：${failed ? '失败' : '通过'}`,
+            `- 阶段：${stage}`,
+            `- 浏览器错误：${browserErrors}`,
+            '- 服务日志尾部：', '```text', serverTail || '（无）', '```', ''
+          ];
+          fs.appendFileSync(summaryPath, `${lines.join('\n')}\n`);
+          if (failed) console.log(`::error title=Browser E2E failed::阶段：${stage}；浏览器错误：${browserErrors}`);
+          NODE
       - name: 上传 E2E 失败日志与截图
         if: always()
         uses: actions/upload-artifact@v4

@@ -39,12 +39,12 @@ AGKER_HOST=127.0.0.1 AGKER_PORT=4790 \
 
 ## CI 浏览器 E2E 接入（2026-12-18）
 
-- `package.json` 新增 `e2e` 脚本：`npm run build && node tests/frontend-real-server-e2e.mjs`。先在当前 job 构建服务端与前端，再运行现有真实服务端套件，不依赖其他 job 的构建产物。该 npm 入口不依赖 `tests/e2e/` 目录；入口缺失、构建或测试失败均非零退出。但当前 workflow 的目录检查仍会跳过调用，必须另行修复，不代表 CI 已接通。
+- `package.json` 新增 `e2e` 脚本：`npm run build && node tests/frontend-real-server-e2e.mjs`。先在当前 job 构建服务端与前端，再运行现有真实服务端套件，不依赖其他 job 的构建产物。该 npm 入口不依赖 `tests/e2e/` 目录；入口缺失、构建或测试失败均非零退出。workflow 已在后续任务中接通此命令并提供脱敏摘要，见下方对应记录。
 - 测试仍使用真实服务端、SQLite/RPC/WS、临时 `AGKER_HOME`、loopback fake provider 与临时 fake Agent 包；浏览器以 Playwright Chromium headless 启动，并阻断所有非 loopback 网络请求。没有真实供应商、真实 Agent 账号或 FPK 数据写入。
 - 启动、页面关键路径、任务轮询与流式状态等待均保持至少 90 秒超时；失败路径保存 `test-results/agker-e2e-failure.png`，写入按版本命名的服务日志，并在 stderr 输出浏览器错误与服务日志尾部，便于 CI 定位。
-- CI job 仍需由 workflow 侧安装 Chromium 及 Linux browser dependencies，并直接调用 `npm run e2e`；本切片不修改 workflow。若 runner 未预装 Chromium/依赖，必须在 workflow 扩展写集中解决，不能以 skip 或伪造通过替代。
+- CI job 由 workflow 安装 Chromium 及 Linux browser dependencies，并直接调用 `npm run e2e`；E2E 输出捕获、脱敏 Step Summary 与失败 annotation 见下方任务分支记录。
 
-本次本机复核（Windows loopback，使用已安装 Chromium 1255；两次均退出码 0）：
+前端切片本机复核（Windows loopback，使用已安装 Chromium 1255；两次均退出码 0）：
 
 | 命令 | Node 22.24.0 | Node 26.15.0 |
 |---|---:|---:|
@@ -57,6 +57,13 @@ AGKER_HOST=127.0.0.1 AGKER_PORT=4790 \
 | `git diff --check` | 0 | 0 |
 
 成功 E2E stdout 日志保存在忽略目录 `test-results/e2e-node22-20261218-final.log` 与 `test-results/e2e-node26-20261218-final.log`；通过结果包含 `status: passed`、`secretAbsentFromDOM: true`、`browserErrors: 0`，截图为 `test-results/agker-e2e-desktop.png` 与 `test-results/agker-e2e-mobile.png`。Node 22 运行使用其 npm CLI，并通过 `AGKER_TEST_NPM` 指向隔离的 npm CLI；未改依赖版本。
+
+## E2E 失败诊断输出（2026-12-19）
+
+- `tests/frontend-real-server-e2e.mjs` 对失败输出单行 JSON：`status`、`stage`、错误原因、浏览器错误、脱敏服务日志尾部及截图路径；阶段覆盖 health、browser_launch、first_run、provider、chat、task、squad、workspace。成功摘要不再包含临时 `AGKER_HOME`。随机访问口令/服务商密钥、临时目录及显式配置的浏览器可执行路径在终端与日志文件中脱敏；测试断言与超时均未放宽。
+- Windows Node v26.15.0 真实服务端浏览器 E2E：`npm run e2e`，显式设置 `AGKER_TEST_BROWSER_EXECUTABLE` 到本机 Chromium 1255，退出码 0；摘要 `status=passed`、`secretAbsentFromDOM=true`、`browserErrors=0`。
+- 失败路径验证：将 `AGKER_TEST_BROWSER_EXECUTABLE` 指向不存在的本地路径，执行 `node tests/frontend-real-server-e2e.mjs`，退出码 1，诊断阶段 `browser_launch`，服务日志尾部存在；复核输出不含配置的浏览器路径或临时 `AGKER_HOME` 路径。首轮默认浏览器路径缺失也曾失败，原因是本机 Playwright 期望 Chromium 1259 而已缓存 1255；显式配置后成功。
+- 后续 workflow 收口见下方「E2E CI 摘要与任务分支验证」：真实 E2E stdout/stderr 捕获到忽略目录，保持原始非零退出；无条件发布脱敏 Step Summary，失败阶段附带 `::error` annotation。
 
 ## 2026-12-16 本机最终结果
 
@@ -125,3 +132,10 @@ Playwright 1.66.0 默认期望 Chromium 1259，但机器缓存的可执行浏览
   也可用记录中的具体入口 `node tests/frontend-real-server-e2e.mjs`。测试会生成临时假 Agent 包、loopback fake provider 与独立临时数据；不验证真实模型推理、真实 Agent 账号或生产 squad runner。本次文档收口未重跑浏览器 E2E，历史双版本结果与截图路径在上文，退出码/日志细节应以当次运行重新采集。
 - 本次只重跑 `node scripts/verify.mjs`：Windows Node v26.15.0，退出码 0（8/8 步、96/96 单测、包检查器 9/9、DB/path smoke 15/15）。没有重跑 Node 22、浏览器、Debian 12/FNPack；这一结果不补足 M7 产包或真机验收。
 - 全局限制仍是：真实供应商推理未验证；Debian/FNPack FPK 产物/sha256/identity 与真实 fnOS 安装升级卸载不在本记录的已验证证据中。
+
+## E2E CI 摘要与任务分支验证（2026-12-19）
+
+- `.github/workflows/agker-v3-fpk.yml` 中真实 E2E 步骤将 stdout/stderr 与退出码写入 ignored `test-results/` 文件；步骤用实际命令退出状态返回，不转换失败。既有 always artifact 上传保留；E2E job 与 `fpk.needs: [unit, e2e]` 保留。
+- 后续 always 步骤从 E2E 单行 JSON 诊断中提取阶段、浏览器错误和服务日志尾部，只写公开 Step Summary 前执行路径、AGKER_HOME、凭据模式脱敏；缺少诊断/捕获文件时安全生成失败摘要。失败路径发 `::error`，不触碰 E2E 断言或等待。
+- 本机 Windows Node v26.15.0：`npm run e2e` 用 Chromium 1255 退出 0（`status=passed`、`browserErrors=0`）；缺失浏览器路径测试退出 1，阶段 `browser_launch`，绝对路径被 E2E 诊断脱敏。摘要脚本通过临时 fixture 验证含敏感路径/值与捕获文件缺失两种情况。
+- `npm test` 退出 0（96/96）；`npm run verify` 退出 0（8 步，96/96 单测、15/15 DB/path、包检查器 9/9）；`node --check tests/frontend-real-server-e2e.mjs` 通过；Prettier YAML parser 解析 workflow 成功，结构断言确认 E2E capture/always summary 与 FPK `needs: [unit, e2e]`。Actions job 结果与实际 CI Step Summary 需在 push 后读取，未验证前不宣称 CI/FPK 成功。

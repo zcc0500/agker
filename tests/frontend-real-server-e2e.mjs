@@ -29,9 +29,14 @@ let app;
 let provider;
 
 let page;
+let stage = 'fixture_setup';
 const pageErrors = [];
 const frames = [];
-const redact = value => String(value).split(secret).join('[redacted]').split(password).join('[redacted]');
+const redact = value => String(value)
+  .split(secret).join('[redacted]')
+  .split(password).join('[redacted]')
+  .split(home).join('[temporary-home]')
+  .split(process.env.AGKER_TEST_BROWSER_EXECUTABLE || '\u0000').join('[browser-executable]');
 
 const fakeProvider = createServer((req, res) => {
   if (req.url !== '/v1/models' || req.headers.authorization !== `Bearer ${secret}`) {
@@ -69,6 +74,7 @@ app.stdout.setEncoding('utf8'); app.stderr.setEncoding('utf8');
 app.stdout.on('data', chunk => { logs = (logs + chunk).slice(-25000); }); app.stderr.on('data', chunk => { logs = (logs + chunk).slice(-25000); });
 let url;
   url = `http://127.0.0.1:${appPort}`;
+  stage = 'health';
   const deadline = Date.now() + 90000;
   while (true) {
     if (app.exitCode !== null) throw new Error(`server exited ${app.exitCode}: ${logs}`);
@@ -77,6 +83,7 @@ let url;
     await new Promise(r => setTimeout(r, 100));
   }
   console.log('[e2e] server healthy');
+  stage = 'browser_launch';
   const { chromium: chromiumLib } = await import('playwright');
   browser = await chromiumLib.launch({ headless: true, ...(process.env['AGKER_TEST_BROWSER_EXECUTABLE'] ? { executablePath: process.env['AGKER_TEST_BROWSER_EXECUTABLE'] } : {}) });
   page = await browser.newPage({ viewport: { width: 1440, height: 950 }, reducedMotion: 'reduce' });
@@ -86,6 +93,7 @@ let url;
   page.on('pageerror', error => pageErrors.push(error.message));
   page.on('console', message => { if (message.type() === 'error' && !/Failed to load resource: the server responded with a status of 400/.test(message.text())) pageErrors.push(message.text()); });
   page.on('response', response => { if(response.status()>=400) { let method='';try{method=response.request().postDataJSON()?.method||'';}catch{} if(!((method==='skills.scan'&&response.status()===400)||(method==='workspace.readFile'&&response.status()===400))) pageErrors.push(`${response.status()} ${response.url()} ${method}`); } });
+  stage = 'first_run';
   await page.goto(url, { waitUntil: 'networkidle', timeout: 90000 });
   await page.getByRole('heading', { name: '把 Agker 配好，开始工作' }).waitFor({ state: 'visible', timeout: 90000 });
   await page.getByLabel('访问口令').fill(password);
@@ -97,6 +105,7 @@ let url;
   await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('button', { name: '前往模型服务商设置' }).click();
   console.log('[e2e] onboarding authenticated');
+  stage = 'provider';
   await page.getByRole('heading', { name: '模型服务商', exact: true }).waitFor();
   await page.getByLabel('名称').fill('本地 E2E provider');
   await page.getByLabel('Base URL').fill(`http://127.0.0.1:${providerPort}/v1`);
@@ -192,6 +201,7 @@ let url;
   await assertNoSecrets(loginPage); await loginContext.close();
   console.log('[e2e] PASS first-run, real login, provider catalog/secret clearing, template multi-bind, local npm install, route, settings save/cancel/readback, mobile placeholders/chat');
   await page.screenshot({ path: join(results, 'agker-e2e-desktop-settings.png'), fullPage: true });
+  stage = 'chat';
   await page.getByRole('button', { name: '新建会话' }).first().click();
   await page.getByRole('heading', { name: '新会话' }).waitFor({ timeout: 90000 });
   await page.getByLabel('消息内容').fill('请输出可验证的假流内容');
@@ -217,6 +227,7 @@ let url;
   await page.getByText('FAKE_STREAM_BEGIN').waitFor({ timeout: 90000 });
   assert.doesNotMatch(await page.content(), new RegExp(secret));
 
+  stage = 'task';
   const chatList = await rpc(page, 'chat.list', { limit: 200 });
   const linkedChat = chatList.items[0]; assert.ok(linkedChat?.id, 'task flow has a real server conversation');
   await page.getByRole('button', { name: '任务', exact: true }).first().click();
@@ -252,6 +263,7 @@ let url;
   await page.getByText('状态：已完成').waitFor();
   console.log('[e2e] task create → associated chat execution → approval → rework → approval → accepted → completed');
   // Real M5 orchestration, M6 capabilities and readonly workspace boundaries.
+  stage = 'squad';
   await rpc(page, 'squads.create', { name: 'E2E Squad', leaderAgentId: 'claude', members: [{agentId:'claude',role:'leader',capability:'readOnly'},{agentId:'codex',role:'developer',capability:'develop'}] });
   const teamTask = await rpc(page, 'tasks.create', {title:'E2E Runner Boundary',requirement:'Verify the configured runner boundary.',conversationId:linkedChat.id});
   await rpc(page, 'tasks.start', {id:teamTask.id});
@@ -264,6 +276,7 @@ let url;
   await page.getByText(/No safe multi-agent runner configured/).waitFor();
   // The server's default runner is intentionally fail-closed; assert it never claims success.
   assert.doesNotMatch(await page.locator('.form-card').filter({hasText:'运行 ·'}).innerText(), /已完成/);
+  stage = 'workspace';
   await page.getByRole('button', { name: '设置', exact: true }).first().click();
   await page.getByRole('button', { name: '技能与 MCP', exact: true }).click();
   await page.getByRole('button', { name: '扫描' }).click();
@@ -324,15 +337,16 @@ let url;
   assert.equal(frames.some(frame => frame.includes(secret) || frame.includes(password)), false, 'WS frames contain no test secrets');
   assert.equal(pageErrors.length, 0, `browser console/page errors: ${pageErrors.join(' | ')}`);
 
-  console.log(JSON.stringify({ status: 'passed', url, home, screenshotDesktop: join(results, 'agker-e2e-desktop.png'), screenshotMobile: join(results, 'agker-e2e-mobile.png'), secretAbsentFromDOM: true, browserErrors: pageErrors.length }, null, 2));
+  console.log(JSON.stringify({ status: 'passed', stage: 'complete', screenshotDesktop: 'test-results/agker-e2e-desktop.png', screenshotMobile: 'test-results/agker-e2e-mobile.png', secretAbsentFromDOM: true, browserErrors: pageErrors.length }));
 } catch (error) {
   if (page) { await page.locator('input[type=password]').evaluateAll(inputs => { for (const input of inputs) input.value = ''; }).catch(() => {}); await page.screenshot({ path: join(results, 'agker-e2e-failure.png'), fullPage: true }).catch(() => {}); }
   try { logs += await readFile(join(home, 'logs', 'agker.log'), 'utf8'); } catch (logError) { logs += `log read failure: ${logError.message}`; }
-  await writeFile(join(results, `agker-e2e-${process.version}.log`), redact(logs));
-  console.error(redact(`[e2e] FAILED: ${error instanceof Error ? error.stack : String(error)}`));
-  console.error(redact(`[e2e] browser console/page errors: ${pageErrors.join(' | ')}`));
-  console.error(`[e2e] server log tail:\n${redact(logs.slice(-12000))}`);
-  throw error;
+  const safeLogs = redact(logs.slice(-12000));
+  const browserErrors = redact(pageErrors.join(' | '));
+  const reason = redact(error instanceof Error ? error.stack || error.message : String(error));
+  await writeFile(join(results, `agker-e2e-${process.version}.log`), safeLogs);
+  console.error(JSON.stringify({ status: 'failed', stage, reason, browserErrors, serverLogTail: safeLogs, screenshot: page ? 'test-results/agker-e2e-failure.png' : null }));
+  throw new Error(`E2E failed during ${stage}; see structured diagnostic above`);
 } finally {
   await browser?.close();
   await new Promise(resolveClose => fakeProvider.close(resolveClose));
